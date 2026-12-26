@@ -1,0 +1,17 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# Downloaded PDFium binaries (see README.md for setup)
+/vendor/pdfium/
+libpdfium.*
+pdfium.dll
+pdfium.dll.lib
+pdfium.lib
+*.dylib
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
