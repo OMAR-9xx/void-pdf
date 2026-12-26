@@ -5,43 +5,12 @@
 //! `vendor/pdfium/bin/` inside the project.
 
 use std::error::Error;
-use std::path::PathBuf;
 
 use pdfium_render::prelude::*;
-
-fn find_pdfium() -> Result<PathBuf, Box<dyn Error>> {
-    if let Ok(path) = std::env::var("PDFIUM_PATH") {
-        let candidate = PathBuf::from(path);
-        let library = if candidate.is_dir() {
-            Pdfium::pdfium_platform_library_name_at_path(&candidate)
-        } else {
-            candidate
-        };
-        if library.is_file() {
-            return Ok(library);
-        }
-        return Err(format!(
-            "PDFIUM_PATH is set but no PDFium library exists at {}",
-            library.display()
-        )
-        .into());
-    }
-
-    let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium/bin");
-    let library = Pdfium::pdfium_platform_library_name_at_path(&bundled);
-    if library.is_file() {
-        return Ok(library);
-    }
-
-    Err(format!(
-        "PDFium library not found at {}; set PDFIUM_PATH or follow README.md",
-        library.display()
-    )
-    .into())
-}
+use rust_pdf_studio::pdfium::locate_library;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let library = find_pdfium()?;
+    let library = locate_library()?;
     let pdfium = Pdfium::new(Pdfium::bind_to_library(&library)?);
 
     let mut document = pdfium.create_new_pdf()?;

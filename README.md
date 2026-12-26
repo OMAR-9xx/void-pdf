@@ -4,7 +4,16 @@ A cross-platform, open-source desktop PDF reader, page organizer, and text edito
 
 ## Status
 
-Phase 1: project skeleton and PDFium smoke test. Features are being added phase by phase.
+- Phase 1: project skeleton and PDFium smoke test.
+- Phase 2: `pdf_ops` — pure-Rust, in-memory page operations (merge, split, remove, extract, reorder, duplicate, blank page) with lopdf tests and PDFium round-trip validation.
+
+Features are being added phase by phase.
+
+## Library overview
+
+- `pdf_ops`: page manipulation on in-memory PDF bytes (`Vec<u8>`), no file or GUI access.
+  Functions: `merge`, `split`, `extract`, `remove`, `reorder`, `duplicate`, `insert_blank_page`,
+  `page_count`, plus page-range parsers for typed input such as `"1-3, 5"`.
 
 ## PDFium setup
 
@@ -18,7 +27,9 @@ and place it where the app looks for it:
 | macOS | `libpdfium.dylib` | `vendor/pdfium/bin/libpdfium.dylib` |
 | Linux | `libpdfium.so` | `vendor/pdfium/bin/libpdfium.so` |
 
-Alternatively set `PDFIUM_PATH` to the library file or its containing directory.
+Alternatively set `PDFIUM_PATH` to the library file or its containing directory. The app checks
+`PDFIUM_PATH` first, then `vendor/pdfium/bin/`, then the executable's directory (or `pdfium/`
+beside it).
 
 ```sh
 # Windows (PowerShell)
@@ -45,6 +56,17 @@ Verify PDFium loads:
 ```sh
 cargo run --example pdfium_smoke
 ```
+
+## Testing
+
+```sh
+cargo test
+```
+
+The `pdfium_roundtrip_tests` integration test loads the output of every page operation back into
+PDFium and checks page counts, page sizes and text extraction. It uses the same PDFium lookup as
+the app; when the library is missing it prints a `SKIP` notice and passes. Set `PDFIUM_REQUIRE=1`
+(for example in CI) to make a missing library a test failure instead.
 
 ## License
 

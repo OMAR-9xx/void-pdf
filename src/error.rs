@@ -19,6 +19,9 @@ pub enum AppError {
 
     #[error("Invalid page range: {0}")]
     InvalidRange(String),
+
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
 
 impl From<pdfium_render::prelude::PdfiumError> for AppError {
