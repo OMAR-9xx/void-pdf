@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { pageImageUrl } from "../hooks/usePdfCommands";
-import type { DocumentTab, ScrollOffset } from "../state/types";
+import type { DocumentTab, PageInfo, PageTextMap, ScrollOffset, TextSpanId } from "../state/types";
 import {
   MAX_ZOOM,
   MIN_ZOOM,
@@ -16,6 +16,7 @@ import {
   scalePercentForRender,
   wheelDeltaToZoomFactor,
 } from "../state/zoom";
+import { TextEditOverlay } from "./TextEditOverlay";
 
 export interface ZoomRequest {
   seq: number;
@@ -33,9 +34,19 @@ interface DocumentViewportProps {
   tab: DocumentTab;
   zoomRequest: ZoomRequest | null;
   jumpRequest: JumpRequest | null;
+  pageTextByKey: Record<string, PageTextMap>;
+  activeSpanKey: string | null;
   onSyncPage: (docId: number, page: number) => void;
   onSyncZoom: (docId: number, zoom: number, fitMode: DocumentTab["fitMode"]) => void;
   onSyncScroll: (docId: number, offset: ScrollOffset) => void;
+  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void;
+  onSelectSpan: (spanKey: string | null) => void;
+  onCommitSpan: (
+    docId: number,
+    pageIndex: number,
+    spanId: TextSpanId,
+    newText: string,
+  ) => Promise<boolean>;
 }
 
 function touchDistance(a: Touch, b: Touch): number {
@@ -46,9 +57,14 @@ export const DocumentViewport = memo(function DocumentViewport({
   tab,
   zoomRequest,
   jumpRequest,
+  pageTextByKey,
+  activeSpanKey,
   onSyncPage,
   onSyncZoom,
   onSyncScroll,
+  onRequestTextMap,
+  onSelectSpan,
+  onCommitSpan,
 }: DocumentViewportProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 600 });
@@ -361,6 +377,12 @@ export const DocumentViewport = memo(function DocumentViewport({
           <PageCanvas
             docId={tab.docId}
             pageIndex={pageIndex}
+            page={page}
+            pageVersion={tab.pageVersions[pageIndex] ?? 0}
+            zoom={tab.zoom}
+            editMode={tab.editMode}
+            pageText={pageTextByKey[`${tab.docId}:${pageIndex}`]}
+            activeSpanKey={activeSpanKey}
             x={x}
             y={y}
             width={width}
@@ -369,6 +391,9 @@ export const DocumentViewport = memo(function DocumentViewport({
             targetWidthPx={targetWidthPx}
             eager
             rootRef={scrollerRef}
+            onRequestTextMap={onRequestTextMap}
+            onSelectSpan={onSelectSpan}
+            onCommitSpan={onCommitSpan}
           />
         </div>
       </div>
@@ -389,13 +414,20 @@ export const DocumentViewport = memo(function DocumentViewport({
         className="relative"
       >
         {continuousLayout.slots.map((slot) => {
-          const debouncedCssWidth = Math.round(tab.pages[slot.pageIndex].widthPt * debouncedZoom);
+          const page = tab.pages[slot.pageIndex];
+          const debouncedCssWidth = Math.round(page.widthPt * debouncedZoom);
           const targetWidthPx = exactTargetWidthPx(debouncedCssWidth, dpr);
           return (
             <PageCanvas
               key={`${tab.docId}-${slot.pageIndex}`}
               docId={tab.docId}
               pageIndex={slot.pageIndex}
+              page={page}
+              pageVersion={tab.pageVersions[slot.pageIndex] ?? 0}
+              zoom={tab.zoom}
+              editMode={tab.editMode}
+              pageText={pageTextByKey[`${tab.docId}:${slot.pageIndex}`]}
+              activeSpanKey={activeSpanKey}
               x={Math.round(slot.x)}
               y={Math.round(slot.top)}
               width={Math.round(slot.width)}
@@ -404,6 +436,9 @@ export const DocumentViewport = memo(function DocumentViewport({
               targetWidthPx={targetWidthPx}
               eager={Math.abs(slot.pageIndex - tab.currentPage) <= 1}
               rootRef={scrollerRef}
+              onRequestTextMap={onRequestTextMap}
+              onSelectSpan={onSelectSpan}
+              onCommitSpan={onCommitSpan}
             />
           );
         })}
@@ -415,6 +450,12 @@ export const DocumentViewport = memo(function DocumentViewport({
 interface PageCanvasProps {
   docId: number;
   pageIndex: number;
+  page: PageInfo;
+  pageVersion: number;
+  zoom: number;
+  editMode: boolean;
+  pageText: PageTextMap | undefined;
+  activeSpanKey: string | null;
   x: number;
   y: number;
   width: number;
@@ -423,6 +464,14 @@ interface PageCanvasProps {
   targetWidthPx: number;
   eager: boolean;
   rootRef: React.RefObject<HTMLDivElement | null>;
+  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void;
+  onSelectSpan: (spanKey: string | null) => void;
+  onCommitSpan: (
+    docId: number,
+    pageIndex: number,
+    spanId: TextSpanId,
+    newText: string,
+  ) => Promise<boolean>;
 }
 
 /**
@@ -436,6 +485,12 @@ interface PageCanvasProps {
 const PageCanvas = memo(function PageCanvas({
   docId,
   pageIndex,
+  page,
+  pageVersion,
+  zoom,
+  editMode,
+  pageText,
+  activeSpanKey,
   x,
   y,
   width,
@@ -444,6 +499,9 @@ const PageCanvas = memo(function PageCanvas({
   targetWidthPx,
   eager,
   rootRef,
+  onRequestTextMap,
+  onSelectSpan,
+  onCommitSpan,
 }: PageCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(eager);
@@ -464,7 +522,9 @@ const PageCanvas = memo(function PageCanvas({
   }, [rootRef]);
 
   const targetUrl =
-    inView || eager ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx) : null;
+    inView || eager
+      ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx, pageVersion)
+      : null;
 
   useEffect(() => {
     if (!targetUrl || targetUrl === displayedUrl) return;
@@ -508,6 +568,20 @@ const PageCanvas = memo(function PageCanvas({
         <span className="text-[13px] text-muted">
           {failed ? `Page ${pageIndex + 1} could not be rendered` : `Rendering page ${pageIndex + 1}…`}
         </span>
+      )}
+      {editMode && (inView || eager) && (
+        <TextEditOverlay
+          docId={docId}
+          pageIndex={pageIndex}
+          page={page}
+          pageVersion={pageVersion}
+          zoom={zoom}
+          pageText={pageText}
+          activeSpanKey={activeSpanKey}
+          onRequestTextMap={onRequestTextMap}
+          onSelectSpan={onSelectSpan}
+          onCommitSpan={onCommitSpan}
+        />
       )}
     </div>
   );

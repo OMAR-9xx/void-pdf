@@ -2,9 +2,17 @@ import { useEffect } from "react";
 
 interface ShortcutHandlers {
   hasDoc: boolean;
+  editMode: boolean;
+  hasActiveSpanEditor: boolean;
   onOpen: () => void;
   onCloseTab: () => void;
   onCycleTab: (delta: 1 | -1) => void;
+  onToggleEditMode: () => void;
+  onSave: () => void;
+  onSaveAs: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onEscapeEdit: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
@@ -29,13 +37,15 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key;
+      const lower = key.toLowerCase();
+      const editingInput = isEditableTarget(event.target);
 
-      if (mod && key.toLowerCase() === "o") {
+      if (mod && lower === "o") {
         event.preventDefault();
         handlers.onOpen();
         return;
       }
-      if (mod && key.toLowerCase() === "w") {
+      if (mod && lower === "w") {
         event.preventDefault();
         handlers.onCloseTab();
         return;
@@ -51,10 +61,48 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
         return;
       }
 
+      if (handlers.hasDoc && mod && lower === "e") {
+        event.preventDefault();
+        handlers.onToggleEditMode();
+        return;
+      }
+      if (handlers.hasDoc && mod && lower === "s") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handlers.onSaveAs();
+        } else {
+          handlers.onSave();
+        }
+        return;
+      }
+
+      // Guard document Undo/Redo so native input/textarea undo/redo keeps working while typing.
+      if (handlers.hasDoc && !editingInput && mod && lower === "z") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          handlers.onRedo();
+        } else {
+          handlers.onUndo();
+        }
+        return;
+      }
+      if (handlers.hasDoc && !editingInput && mod && lower === "y") {
+        event.preventDefault();
+        handlers.onRedo();
+        return;
+      }
+
+      // Escape exits Edit Mode when no inline span editor is currently handling Escape.
+      if (key === "Escape" && handlers.hasDoc && handlers.editMode && !handlers.hasActiveSpanEditor && !editingInput) {
+        event.preventDefault();
+        handlers.onEscapeEdit();
+        return;
+      }
+
       // Always intercept browser zoom hotkeys so WebView2 never scales the UI chrome.
       if (mod && (key === "0" || key === "+" || key === "=" || key === "-" || key === "_")) {
         event.preventDefault();
-        if (!handlers.hasDoc || isEditableTarget(event.target)) {
+        if (!handlers.hasDoc || editingInput) {
           return;
         }
         if (key === "0") {
@@ -67,7 +115,7 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
         return;
       }
 
-      if (!handlers.hasDoc || isEditableTarget(event.target)) {
+      if (!handlers.hasDoc || editingInput) {
         return;
       }
 

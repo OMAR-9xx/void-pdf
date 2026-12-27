@@ -10,6 +10,7 @@ interface ThumbnailSidebarProps {
   open: boolean;
   docId: number;
   pages: PageInfo[];
+  pageVersions: Record<number, number>;
   currentPage: number;
   onSelectPage: (pageIndex: number) => void;
 }
@@ -22,6 +23,7 @@ export const ThumbnailSidebar = memo(function ThumbnailSidebar({
   open,
   docId,
   pages,
+  pageVersions,
   currentPage,
   onSelectPage,
 }: ThumbnailSidebarProps) {
@@ -58,6 +60,7 @@ export const ThumbnailSidebar = memo(function ThumbnailSidebar({
               key={`${docId}-${index}`}
               docId={docId}
               pageIndex={index}
+              pageVersion={pageVersions[index] ?? 0}
               page={page}
               active={index === currentPage}
               tabIndex={open ? 0 : -1}
@@ -78,6 +81,7 @@ export const ThumbnailSidebar = memo(function ThumbnailSidebar({
 interface ThumbnailItemProps {
   docId: number;
   pageIndex: number;
+  pageVersion: number;
   page: PageInfo;
   active: boolean;
   tabIndex: number;
@@ -89,6 +93,7 @@ interface ThumbnailItemProps {
 const ThumbnailItem = memo(function ThumbnailItem({
   docId,
   pageIndex,
+  pageVersion,
   page,
   active,
   tabIndex,
@@ -122,7 +127,7 @@ const ThumbnailItem = memo(function ThumbnailItem({
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const targetPx = Math.min(360, exactTargetWidthPx(w, dpr));
   const scalePct = scalePercentForRender(targetPx / Math.max(1, page.widthPt), 1);
-  const src = visible ? pageImageUrl(docId, pageIndex, scalePct, targetPx) : null;
+  const src = visible ? pageImageUrl(docId, pageIndex, scalePct, targetPx, pageVersion) : null;
 
   return (
     <button

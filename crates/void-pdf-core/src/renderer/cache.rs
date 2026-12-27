@@ -100,6 +100,22 @@ impl BitmapCache {
         }
     }
 
+    /// Evicts every cached entry for one page of `doc_id` (used after live text edits).
+    pub fn remove_page(&mut self, doc_id: DocId, page_index: usize) {
+        let keys: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, _)| {
+                (key.doc_id == doc_id && key.page_index == page_index).then_some(key)
+            })
+            .collect();
+        for key in keys {
+            if let Some(old) = self.entries.pop(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.png_bytes.len());
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;

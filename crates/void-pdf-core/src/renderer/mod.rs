@@ -10,7 +10,7 @@ pub use cache::{
     THUMBNAIL_CACHE_BYTES, THUMBNAIL_CACHE_ENTRIES, buffered_page_range,
 };
 pub use coords::{PageGeometry, Point, Rotation, ScreenRect};
-pub use worker::{DocId, DocumentMeta, PageMeta, RenderWorker, RenderedImage};
+pub use worker::{DocId, DocumentMeta, EditResult, PageMeta, RenderWorker, RenderedImage};
 
 /// Upper bound on a rendered bitmap width, keeping memory bounded at extreme zoom levels.
 pub const MAX_RENDER_WIDTH_PX: u32 = 8192;

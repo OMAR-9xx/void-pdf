@@ -44,6 +44,19 @@
   --keycap-bg: rgba(255, 255, 255, 0.06);
   --keycap-border: rgba(255, 255, 255, 0.12);
 
+  --edit-span-hover: rgba(82, 145, 248, 0.12);
+  --edit-span-hover-border: rgba(82, 145, 248, 0.52);
+  --edit-span-active: rgba(255, 255, 255, 0.96);
+  --edit-span-active-fg: #111827;
+  --edit-span-active-border: #5291f8;
+  --edit-span-readonly: rgba(148, 163, 184, 0.52);
+  --edit-span-readonly-hover: rgba(148, 163, 184, 0.14);
+  --badge-fallback-bg: rgba(38, 30, 14, 0.92);
+  --badge-fallback-border: rgba(245, 179, 66, 0.45);
+  --badge-fallback-fg: #ffd584;
+  --dirty-dot: #5291f8;
+  --scrim-modal: rgba(8, 10, 14, 0.56);
+
   --shadow-paper:
     0 24px 48px -12px rgba(0, 0, 0, 0.56),
     0 8px 20px -4px rgba(0, 0, 0, 0.36),
@@ -102,6 +115,19 @@
 
   --keycap-bg: rgba(20, 24, 32, 0.045);
   --keycap-border: rgba(20, 24, 32, 0.12);
+
+  --edit-span-hover: rgba(29, 86, 194, 0.09);
+  --edit-span-hover-border: rgba(29, 86, 194, 0.50);
+  --edit-span-active: rgba(255, 255, 255, 0.98);
+  --edit-span-active-fg: #111827;
+  --edit-span-active-border: #1d56c2;
+  --edit-span-readonly: rgba(100, 116, 139, 0.55);
+  --edit-span-readonly-hover: rgba(100, 116, 139, 0.12);
+  --badge-fallback-bg: rgba(255, 247, 230, 0.95);
+  --badge-fallback-border: rgba(180, 115, 18, 0.42);
+  --badge-fallback-fg: #7c4806;
+  --dirty-dot: #1d56c2;
+  --scrim-modal: rgba(15, 23, 42, 0.28);
 
   --shadow-paper:
     0 20px 44px -14px rgba(15, 23, 42, 0.20),
@@ -163,6 +189,19 @@
   --keycap-bg: #141414;
   --keycap-border: #ffffff;
 
+  --edit-span-hover: rgba(122, 176, 255, 0.24);
+  --edit-span-hover-border: #7ab0ff;
+  --edit-span-active: #ffffff;
+  --edit-span-active-fg: #000000;
+  --edit-span-active-border: #7ab0ff;
+  --edit-span-readonly: #d9d9d9;
+  --edit-span-readonly-hover: rgba(255, 255, 255, 0.18);
+  --badge-fallback-bg: #0a0a0a;
+  --badge-fallback-border: #ffd24d;
+  --badge-fallback-fg: #ffd24d;
+  --dirty-dot: #7ab0ff;
+  --scrim-modal: rgba(0, 0, 0, 0.82);
+
   --shadow-paper: 0 0 0 1px #ffffff;
   --shadow-floating: 0 0 0 1px #ffffff;
   --shadow-card: 0 0 0 1px #ffffff;
@@ -209,6 +248,19 @@
 
   --color-keycap-bg: var(--keycap-bg);
   --color-keycap-border: var(--keycap-border);
+
+  --color-edit-span-hover: var(--edit-span-hover);
+  --color-edit-span-hover-border: var(--edit-span-hover-border);
+  --color-edit-span-active: var(--edit-span-active);
+  --color-edit-span-active-fg: var(--edit-span-active-fg);
+  --color-edit-span-active-border: var(--edit-span-active-border);
+  --color-edit-span-readonly: var(--edit-span-readonly);
+  --color-edit-span-readonly-hover: var(--edit-span-readonly-hover);
+  --color-badge-fallback-bg: var(--badge-fallback-bg);
+  --color-badge-fallback-border: var(--badge-fallback-border);
+  --color-badge-fallback-fg: var(--badge-fallback-fg);
+  --color-dirty-dot: var(--dirty-dot);
+  --color-scrim-modal: var(--scrim-modal);
 
   --shadow-paper: var(--shadow-paper);
   --shadow-floating: var(--shadow-floating);

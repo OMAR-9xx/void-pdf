@@ -143,6 +143,14 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
                   <span className="pointer-events-none min-w-0 flex-1 truncate select-none">
                     {tab.title}
                   </span>
+                  {tab.isDirty && (
+                    <span
+                      data-testid="tab-dirty-dot"
+                      aria-label="Unsaved changes"
+                      title="Unsaved changes"
+                      className="pointer-events-none h-1.5 w-1.5 shrink-0 rounded-full bg-dirty-dot"
+                    />
+                  )}
                   <button
                     type="button"
                     aria-label={`Close ${tab.title}`}

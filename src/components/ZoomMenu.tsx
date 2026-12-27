@@ -51,14 +51,14 @@ export const ZoomMenu = memo(function ZoomMenu({
   const percentText = `${Math.round(zoom * 100)}%`;
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
         title="Zoom presets (Ctrl+0 for 100%)"
         onClick={() => setMenuOpen(!open)}
-        className="flex h-7 min-w-[66px] items-center justify-center gap-1 rounded-full px-2.5 font-mono text-[12px] text-primary tabular-nums transition-colors duration-150 hover:bg-hover active:bg-pressed"
+        className="flex h-7 min-w-[54px] shrink-0 items-center justify-center gap-0.5 whitespace-nowrap rounded-full px-1.5 font-mono text-[12px] text-primary tabular-nums transition-colors duration-150 hover:bg-hover active:bg-pressed sm:min-w-[66px] sm:gap-1 sm:px-2.5"
       >
         <span>{percentText}</span>
         <ChevronDown

@@ -7,22 +7,46 @@ import { ErrorBanner } from "./components/ErrorBanner";
 import { FloatingControlPill } from "./components/FloatingControlPill";
 import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
 import { UnifiedTopBar } from "./components/UnifiedTopBar";
+import { UnsavedChangesDialog } from "./components/UnsavedChangesDialog";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import {
   closeDocumentCommand,
+  editTextSpanCommand,
+  extractPageTextCommand,
   isTauriRuntime,
   openDocumentCommand,
   pickPdfFilesCommand,
+  pickSavePdfPathCommand,
+  redoDocumentCommand,
+  saveDocumentCommand,
+  undoDocumentCommand,
   useFileDrop,
 } from "./hooks/usePdfCommands";
 import { useTheme } from "./hooks/useTheme";
 import { createDemoDocument, isDemoMode } from "./state/demo";
 import { initialTabsState, tabsReducer } from "./state/tabs";
-import type { DocumentTab, FitMode, ScrollOffset, ViewMode } from "./state/types";
+import type {
+  DocumentTab,
+  EditResult,
+  FitMode,
+  PageTextMap,
+  ScrollOffset,
+  TextSpanId,
+  ViewMode,
+} from "./state/types";
 import { ZOOM_STEP } from "./state/zoom";
 
 function isPdfPath(path: string): boolean {
   return path.trim().toLowerCase().endsWith(".pdf");
+}
+
+function fileNameFromPath(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export function App() {
@@ -38,9 +62,18 @@ export function App() {
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest | null>(null);
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
 
+  const [pageTextByKey, setPageTextByKey] = useState<Record<string, PageTextMap>>({});
+  const [activeSpanKey, setActiveSpanKey] = useState<string | null>(null);
+  const [pendingCloseDocId, setPendingCloseDocId] = useState<number | null>(null);
+  const [savingBeforeClose, setSavingBeforeClose] = useState(false);
+
   const reqSeqRef = useRef(0);
   // Keep live scroll offsets in a ref map so scrolling never re-renders top bar or HUD.
   const scrollMapRef = useRef<Map<number, ScrollOffset>>(new Map());
+  // Tracks the version loaded (or currently in flight) for each `docId:pageIndex`.
+  const textVersionRef = useRef<Map<string, number>>(new Map());
+  const tabsRef = useRef(tabsState.tabs);
+  tabsRef.current = tabsState.tabs;
 
   // Reveal the window only after the first styled frame paints (prevents white flash).
   useEffect(() => {
@@ -66,6 +99,15 @@ export function App() {
     return live ? { ...activeTab, scrollOffset: live } : activeTab;
   }, [activeTab]);
 
+  const pendingCloseTab = useMemo(() => {
+    if (pendingCloseDocId === null) return null;
+    return tabsState.tabs.find((tab) => tab.docId === pendingCloseDocId) ?? null;
+  }, [pendingCloseDocId, tabsState.tabs]);
+
+  useEffect(() => {
+    setActiveSpanKey(null);
+  }, [tabsState.activeDocId, activeTab?.editMode]);
+
   const openPaths = useCallback(async (paths: string[]) => {
     if (paths.length === 0) return;
     if (!isTauriRuntime()) {
@@ -83,7 +125,7 @@ export function App() {
         const info = await openDocumentCommand(path);
         dispatch({ type: "open", doc: info });
       } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(formatError(err));
       }
     }
     setGlobalError(errors.length > 0 ? errors.join(" · ") : null);
@@ -100,12 +142,26 @@ export function App() {
         await openPaths(paths);
       }
     } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : String(err));
+      setGlobalError(formatError(err));
     }
   }, [openPaths]);
 
-  const handleCloseTab = useCallback((docId: number) => {
+  const finalizeCloseTab = useCallback((docId: number) => {
     scrollMapRef.current.delete(docId);
+    const prefix = `${docId}:`;
+    for (const key of Array.from(textVersionRef.current.keys())) {
+      if (key.startsWith(prefix)) textVersionRef.current.delete(key);
+    }
+    setPageTextByKey((prev) => {
+      let changed = false;
+      const next: Record<string, PageTextMap> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) changed = true;
+        else next[k] = v;
+      }
+      return changed ? next : prev;
+    });
+    setPendingCloseDocId((curr) => (curr === docId ? null : curr));
     dispatch({ type: "close", docId });
     if (isTauriRuntime()) {
       void closeDocumentCommand(docId).catch(() => {
@@ -113,6 +169,18 @@ export function App() {
       });
     }
   }, []);
+
+  const handleCloseTab = useCallback(
+    (docId: number) => {
+      const target = tabsRef.current.find((tab) => tab.docId === docId);
+      if (target?.isDirty) {
+        setPendingCloseDocId(docId);
+        return;
+      }
+      finalizeCloseTab(docId);
+    },
+    [finalizeCloseTab],
+  );
 
   const handleSelectTab = useCallback((docId: number) => {
     dispatch({ type: "select", docId });
@@ -157,6 +225,138 @@ export function App() {
     [activeTab],
   );
 
+  const handleToggleEditMode = useCallback(() => {
+    if (!activeTab) return;
+    dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: !activeTab.editMode });
+  }, [activeTab]);
+
+  const handleExitEditMode = useCallback(() => {
+    if (!activeTab) return;
+    setActiveSpanKey(null);
+    dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: false });
+  }, [activeTab]);
+
+  const applyEditResult = useCallback((docId: number, result: EditResult) => {
+    const key = `${docId}:${result.page_index}`;
+    const current = tabsRef.current.find((t) => t.docId === docId);
+    const nextVersion = (current?.pageVersions[result.page_index] ?? 0) + 1;
+    textVersionRef.current.set(key, nextVersion);
+    setPageTextByKey((prev) => ({ ...prev, [key]: result.page_text }));
+    dispatch({
+      type: "applyEditResult",
+      docId,
+      pageIndex: result.page_index,
+      isDirty: result.is_dirty,
+      canUndo: result.can_undo,
+      canRedo: result.can_redo,
+    });
+  }, []);
+
+  const handleRequestTextMap = useCallback(
+    (docId: number, pageIndex: number, version: number) => {
+      const key = `${docId}:${pageIndex}`;
+      if (textVersionRef.current.get(key) === version) return;
+      textVersionRef.current.set(key, version);
+
+      void extractPageTextCommand(docId, pageIndex)
+        .then((map) => {
+          if (textVersionRef.current.get(key) === version) {
+            setPageTextByKey((prev) => ({ ...prev, [key]: map }));
+          }
+        })
+        .catch((err) => {
+          if (textVersionRef.current.get(key) === version) {
+            textVersionRef.current.delete(key);
+          }
+          dispatch({ type: "setError", docId, error: formatError(err) });
+        });
+    },
+    [],
+  );
+
+  const handleCommitSpan = useCallback(
+    async (
+      docId: number,
+      pageIndex: number,
+      spanId: TextSpanId,
+      newText: string,
+    ): Promise<boolean> => {
+      try {
+        const result = await editTextSpanCommand(docId, pageIndex, spanId, newText);
+        applyEditResult(docId, result);
+        return true;
+      } catch (err) {
+        dispatch({ type: "setError", docId, error: formatError(err) });
+        return false;
+      }
+    },
+    [applyEditResult],
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (!activeTab || !activeTab.canUndo) return;
+    setActiveSpanKey(null);
+    try {
+      const result = await undoDocumentCommand(activeTab.docId);
+      applyEditResult(activeTab.docId, result);
+    } catch (err) {
+      dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+    }
+  }, [activeTab, applyEditResult]);
+
+  const handleRedo = useCallback(async () => {
+    if (!activeTab || !activeTab.canRedo) return;
+    setActiveSpanKey(null);
+    try {
+      const result = await redoDocumentCommand(activeTab.docId);
+      applyEditResult(activeTab.docId, result);
+    } catch (err) {
+      dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+    }
+  }, [activeTab, applyEditResult]);
+
+  const saveTab = useCallback(async (tab: DocumentTab, saveAs: boolean): Promise<boolean> => {
+    try {
+      let targetPath: string | null = null;
+      if (saveAs || !tab.path) {
+        const picked = await pickSavePdfPathCommand(tab.title);
+        if (!picked) return false;
+        targetPath = picked;
+      }
+      const saved = await saveDocumentCommand(tab.docId, targetPath);
+      dispatch({
+        type: "markSaved",
+        docId: tab.docId,
+        path: saved.path,
+        title: saved.title || fileNameFromPath(saved.path),
+      });
+      return true;
+    } catch (err) {
+      dispatch({ type: "setError", docId: tab.docId, error: formatError(err) });
+      return false;
+    }
+  }, []);
+
+  const handleSave = useCallback(() => {
+    if (!activeTab) return;
+    void saveTab(activeTab, false);
+  }, [activeTab, saveTab]);
+
+  const handleSaveAs = useCallback(() => {
+    if (!activeTab) return;
+    void saveTab(activeTab, true);
+  }, [activeTab, saveTab]);
+
+  const handleConfirmSaveAndClose = useCallback(async () => {
+    if (!pendingCloseTab) return;
+    setSavingBeforeClose(true);
+    const saved = await saveTab(pendingCloseTab, false);
+    setSavingBeforeClose(false);
+    if (saved) {
+      finalizeCloseTab(pendingCloseTab.docId);
+    }
+  }, [pendingCloseTab, saveTab, finalizeCloseTab]);
+
   const handleSyncPage = useCallback((docId: number, page: number) => {
     dispatch({ type: "setPage", docId, page });
   }, []);
@@ -189,11 +389,19 @@ export function App() {
   const shortcutHandlers = useMemo(
     () => ({
       hasDoc: activeTab !== null,
+      editMode: activeTab?.editMode ?? false,
+      hasActiveSpanEditor: activeSpanKey !== null,
       onOpen: () => void handleOpenFile(),
       onCloseTab: () => {
         if (activeTab) handleCloseTab(activeTab.docId);
       },
       onCycleTab: handleCycleTab,
+      onToggleEditMode: handleToggleEditMode,
+      onSave: handleSave,
+      onSaveAs: handleSaveAs,
+      onUndo: () => void handleUndo(),
+      onRedo: () => void handleRedo(),
+      onEscapeEdit: handleExitEditMode,
       onZoomIn: handleZoomIn,
       onZoomOut: handleZoomOut,
       onZoomReset: handleZoomReset,
@@ -215,9 +423,16 @@ export function App() {
     }),
     [
       activeTab,
+      activeSpanKey,
       handleOpenFile,
       handleCloseTab,
       handleCycleTab,
+      handleToggleEditMode,
+      handleSave,
+      handleSaveAs,
+      handleUndo,
+      handleRedo,
+      handleExitEditMode,
       handleZoomIn,
       handleZoomOut,
       handleZoomReset,
@@ -250,14 +465,20 @@ export function App() {
               tab={activeTabWithScroll}
               zoomRequest={zoomRequest}
               jumpRequest={jumpRequest}
+              pageTextByKey={pageTextByKey}
+              activeSpanKey={activeSpanKey}
               onSyncPage={handleSyncPage}
               onSyncZoom={handleSyncZoom}
               onSyncScroll={handleSyncScroll}
+              onRequestTextMap={handleRequestTextMap}
+              onSelectSpan={setActiveSpanKey}
+              onCommitSpan={handleCommitSpan}
             />
             <ThumbnailSidebar
               open={sidebarOpen}
               docId={activeTabWithScroll.docId}
               pages={activeTabWithScroll.pages}
+              pageVersions={activeTabWithScroll.pageVersions}
               currentPage={activeTabWithScroll.currentPage}
               onSelectPage={handleGoToPage}
             />
@@ -267,12 +488,21 @@ export function App() {
               zoom={activeTabWithScroll.zoom}
               fitMode={activeTabWithScroll.fitMode}
               viewMode={activeTabWithScroll.viewMode}
+              editMode={activeTabWithScroll.editMode}
+              editingSpanActive={activeSpanKey !== null}
+              isDirty={activeTabWithScroll.isDirty}
+              canUndo={activeTabWithScroll.canUndo}
+              canRedo={activeTabWithScroll.canRedo}
               onGoToPage={handleGoToPage}
               onZoomIn={handleZoomIn}
               onZoomOut={handleZoomOut}
               onSelectZoomPreset={handleSelectZoomPreset}
               onSelectFit={handleSelectFit}
               onSelectViewMode={handleSelectViewMode}
+              onToggleEditMode={handleToggleEditMode}
+              onUndo={() => void handleUndo()}
+              onRedo={() => void handleRedo()}
+              onSave={handleSave}
             />
           </>
         ) : (
@@ -281,6 +511,15 @@ export function App() {
       </main>
 
       <DropOverlay visible={dragHover} />
+      {pendingCloseTab && (
+        <UnsavedChangesDialog
+          fileName={pendingCloseTab.title}
+          saving={savingBeforeClose}
+          onSave={() => void handleConfirmSaveAndClose()}
+          onDiscard={() => finalizeCloseTab(pendingCloseTab.docId)}
+          onCancel={() => setPendingCloseDocId(null)}
+        />
+      )}
       {errorMessage && <ErrorBanner message={errorMessage} onDismiss={handleDismissError} />}
     </div>
   );

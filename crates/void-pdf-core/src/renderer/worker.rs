@@ -10,7 +10,10 @@
 //! protocol handler to serve cached pages directly without touching PDFium.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -21,6 +24,10 @@ use pdfium_render::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::text_edit::{
+    EditHistory, PageTextMap, TextSpanId, apply_text_edit,
+    extract_page_text as extract_page_text_map, replace_stream_content,
+};
 
 use super::cache::{
     BitmapCache, CacheKey, PAGE_CACHE_BYTES, PAGE_CACHE_ENTRIES, RenderedPng,
@@ -52,6 +59,18 @@ pub struct RenderedImage {
     pub height: u32,
     pub rgba: Vec<u8>,
 }
+
+/// Refreshed page text and history state returned after an edit, undo, or redo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditResult {
+    pub page_index: usize,
+    pub page_text: PageTextMap,
+    pub is_dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 enum WorkerCommand {
     OpenDocument {
@@ -85,12 +104,42 @@ enum WorkerCommand {
         target_width_px: u32,
         reply: Sender<Result<RenderedImage, AppError>>,
     },
+    ExtractPageText {
+        doc_id: DocId,
+        page_index: usize,
+        reply: Sender<Result<PageTextMap, AppError>>,
+    },
+    EditTextSpan {
+        doc_id: DocId,
+        page_index: usize,
+        span_id: TextSpanId,
+        new_text: String,
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    Undo {
+        doc_id: DocId,
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    Redo {
+        doc_id: DocId,
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    SaveDocument {
+        doc_id: DocId,
+        target_path: Option<PathBuf>,
+        reply: Sender<Result<PathBuf, AppError>>,
+    },
     Shutdown,
 }
 
 struct OpenEntry {
     doc: PdfDocument<'static>,
     meta: DocumentMeta,
+    path: Option<PathBuf>,
+    /// Raw PDF bytes retained until the first `extract_page_text` / edit / save parses `lopdf_doc`.
+    source_bytes: Option<Vec<u8>>,
+    lopdf_doc: Option<lopdf::Document>,
+    history: EditHistory,
 }
 
 /// Thread-safe handle for talking to the dedicated PDFium worker.
@@ -246,6 +295,70 @@ impl RenderWorker {
         self.recv(rx)?
     }
 
+    /// Extracts text spans, font metadata, and editability flags for one page of an open document.
+    pub fn extract_page_text(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+    ) -> Result<PageTextMap, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::ExtractPageText {
+            doc_id,
+            page_index,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Replaces the text of `span_id` on `page_index`, reloads PDFium from the mutated
+    /// document, invalidates cached bitmaps for that page, and returns refreshed text spans.
+    pub fn edit_text_span(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        span_id: TextSpanId,
+        new_text: impl Into<String>,
+    ) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::EditTextSpan {
+            doc_id,
+            page_index,
+            span_id,
+            new_text: new_text.into(),
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Undoes the most recent text edit on `doc_id` and returns refreshed page text.
+    pub fn undo(&self, doc_id: DocId) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::Undo { doc_id, reply: tx })?;
+        self.recv(rx)?
+    }
+
+    /// Redoes the most recently undone text edit on `doc_id` and returns refreshed page text.
+    pub fn redo(&self, doc_id: DocId) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::Redo { doc_id, reply: tx })?;
+        self.recv(rx)?
+    }
+
+    /// Atomically writes `doc_id` to `target_path` (or its current path when `None`).
+    pub fn save_document(
+        &self,
+        doc_id: DocId,
+        target_path: Option<PathBuf>,
+    ) -> Result<PathBuf, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::SaveDocument {
+            doc_id,
+            target_path,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
     pub fn shutdown(&self) {
         let _ = self.inner.commands.send(WorkerCommand::Shutdown);
         if let Ok(mut slot) = self.inner.thread.lock()
@@ -306,7 +419,7 @@ fn worker_main(
                 let result = std::fs::read(&path)
                     .map_err(AppError::from)
                     .and_then(|bytes| load_document(&mut pdfium, bytes));
-                let out = store_document(doc_id, result, &mut documents);
+                let out = store_document(doc_id, Some(path), result, &mut documents);
                 let _ = reply.send(out);
             }
             WorkerCommand::OpenDocumentBytes {
@@ -315,7 +428,7 @@ fn worker_main(
                 reply,
             } => {
                 let result = load_document(&mut pdfium, bytes);
-                let out = store_document(doc_id, result, &mut documents);
+                let out = store_document(doc_id, None, result, &mut documents);
                 let _ = reply.send(out);
             }
             WorkerCommand::GetDocumentInfo { doc_id, reply } => {
@@ -416,6 +529,88 @@ fn worker_main(
                 };
                 let _ = reply.send(result);
             }
+            WorkerCommand::ExtractPageText {
+                doc_id,
+                page_index,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => extract_text_from_entry(entry, page_index),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::EditTextSpan {
+                doc_id,
+                page_index,
+                span_id,
+                new_text,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => edit_entry_text_span(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        span_id,
+                        &new_text,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::Undo { doc_id, reply } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => apply_history_step(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        true,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::Redo { doc_id, reply } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => apply_history_step(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        false,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::SaveDocument {
+                doc_id,
+                target_path,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => save_entry_document(entry, target_path),
+                };
+                let _ = reply.send(result);
+            }
         }
     }
 
@@ -425,19 +620,292 @@ fn worker_main(
 
 fn store_document(
     doc_id: DocId,
-    result: Result<(PdfDocument<'static>, DocumentMeta), AppError>,
+    path: Option<PathBuf>,
+    result: Result<(PdfDocument<'static>, DocumentMeta, Vec<u8>), AppError>,
     documents: &mut HashMap<DocId, OpenEntry>,
 ) -> Result<DocumentMeta, AppError> {
     match result {
-        Ok((doc, meta)) => {
+        Ok((doc, meta, source_bytes)) => {
             let returned = meta.clone();
-            documents.insert(doc_id, OpenEntry { doc, meta });
+            documents.insert(
+                doc_id,
+                OpenEntry {
+                    doc,
+                    meta,
+                    path,
+                    source_bytes: Some(source_bytes),
+                    lopdf_doc: None,
+                    history: EditHistory::default(),
+                },
+            );
             Ok(returned)
         }
         Err(err) => {
             documents.remove(&doc_id);
             Err(err)
         }
+    }
+}
+
+fn ensure_lopdf_doc(entry: &mut OpenEntry) -> Result<&mut lopdf::Document, AppError> {
+    if entry.lopdf_doc.is_none()
+        && let Some(bytes) = entry.source_bytes.take()
+    {
+        entry.lopdf_doc = Some(lopdf::Document::load_mem(&bytes)?);
+    }
+    entry
+        .lopdf_doc
+        .as_mut()
+        .ok_or_else(|| AppError::Pdf("document structure is unavailable for editing".to_string()))
+}
+
+fn extract_text_from_entry(
+    entry: &mut OpenEntry,
+    page_index: usize,
+) -> Result<PageTextMap, AppError> {
+    let page_count = usize::try_from(entry.doc.pages().len())
+        .map_err(|_| AppError::Pdf("invalid page count".to_string()))?;
+    if page_index >= page_count {
+        return Err(AppError::InvalidInput(format!(
+            "page {} is out of range",
+            page_index + 1
+        )));
+    }
+    if entry.lopdf_doc.is_none()
+        && let Some(bytes) = entry.source_bytes.take()
+    {
+        entry.lopdf_doc = lopdf::Document::load_mem(&bytes).ok();
+    }
+    let page = entry.doc.pages().get(page_index as PdfPageIndex)?;
+    extract_page_text_map(&page, page_index, entry.lopdf_doc.as_ref())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_entry_text_span(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    span_id: TextSpanId,
+    new_text: &str,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    let current_map = extract_text_from_entry(entry, page_index)?;
+    let span = current_map
+        .spans
+        .into_iter()
+        .find(|s| s.id == span_id)
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "text span (object {}) not found on page {}",
+                span_id.object_index,
+                page_index + 1
+            ))
+        })?;
+
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let patch = apply_text_edit(lopdf_doc, page_index, &span, new_text)?;
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ =
+                replace_stream_content(doc, page_index, patch.stream_obj_id, patch.before_content);
+        }
+        return Err(err);
+    }
+
+    entry.history.push(patch);
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
+fn apply_history_step(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    is_undo: bool,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    let patch = if is_undo {
+        entry.history.pop_undo()
+    } else {
+        entry.history.pop_redo()
+    }
+    .ok_or_else(|| {
+        let action = if is_undo { "undo" } else { "redo" };
+        AppError::InvalidInput(format!("nothing to {action}"))
+    })?;
+
+    let (target_bytes, rollback_bytes) = if is_undo {
+        (patch.before_content.clone(), patch.after_content.clone())
+    } else {
+        (patch.after_content.clone(), patch.before_content.clone())
+    };
+    let page_index = patch.page_index;
+    let stream_obj_id = patch.stream_obj_id;
+
+    let result = ensure_lopdf_doc(entry)
+        .and_then(|doc| replace_stream_content(doc, page_index, stream_obj_id, target_bytes))
+        .and_then(|()| reload_entry_from_lopdf(pdfium_slot, entry));
+
+    if let Err(err) = result {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = replace_stream_content(doc, page_index, stream_obj_id, rollback_bytes);
+        }
+        if is_undo {
+            let _ = entry.history.pop_redo();
+        } else {
+            let _ = entry.history.pop_undo();
+        }
+        return Err(err);
+    }
+
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
+fn reload_entry_from_lopdf(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    entry: &mut OpenEntry,
+) -> Result<(), AppError> {
+    let bytes = serialize_lopdf_doc(entry)?;
+    // `load_document` transfers ownership of `bytes` into `PdfDocument::set_source_byte_buffer`.
+    let (new_doc, new_meta, _) = load_document(pdfium_slot, bytes)?;
+    entry.doc = new_doc;
+    entry.meta = new_meta;
+    Ok(())
+}
+
+fn serialize_lopdf_doc(entry: &mut OpenEntry) -> Result<Vec<u8>, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let mut bytes = Vec::new();
+    lopdf_doc.save_to(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn invalidate_page_caches(
+    doc_id: DocId,
+    page_index: usize,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) {
+    if let Ok(mut cache) = page_cache.lock() {
+        cache.remove_page(doc_id, page_index);
+    }
+    if let Ok(mut cache) = thumb_cache.lock() {
+        cache.remove_page(doc_id, page_index);
+    }
+}
+
+fn build_edit_result(entry: &mut OpenEntry, page_index: usize) -> Result<EditResult, AppError> {
+    let page_text = extract_text_from_entry(entry, page_index)?;
+    Ok(EditResult {
+        page_index,
+        page_text,
+        is_dirty: entry.history.is_dirty(),
+        can_undo: entry.history.can_undo(),
+        can_redo: entry.history.can_redo(),
+    })
+}
+
+fn save_entry_document(
+    entry: &mut OpenEntry,
+    target_path: Option<PathBuf>,
+) -> Result<PathBuf, AppError> {
+    let destination = target_path
+        .or_else(|| entry.path.clone())
+        .ok_or_else(|| AppError::InvalidInput("document has no save path".to_string()))?;
+    let bytes = serialize_lopdf_doc(entry)?;
+    write_file_atomically(&destination, &bytes)?;
+    entry.path = Some(destination.clone());
+    entry.history.mark_saved();
+    Ok(destination)
+}
+
+fn write_file_atomically(destination: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.pdf");
+
+    let (tmp_path, mut tmp_file) = create_unique_sibling_file(parent, file_name, "tmp")?;
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(tmp_file);
+
+    let replace_result = replace_destination(&tmp_path, destination, parent, file_name);
+    if replace_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    replace_result
+}
+
+fn create_unique_sibling_file(
+    parent: &Path,
+    file_name: &str,
+    tag: &str,
+) -> Result<(PathBuf, std::fs::File), AppError> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.{tag}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary file",
+    )))
+}
+
+fn replace_destination(
+    tmp_path: &Path,
+    destination: &Path,
+    parent: &Path,
+    file_name: &str,
+) -> Result<(), AppError> {
+    #[cfg(windows)]
+    {
+        if !destination.exists() {
+            return std::fs::rename(tmp_path, destination).map_err(AppError::from);
+        }
+        // `std::fs::rename` fails on Windows when the destination already exists.
+        // Move the existing file aside so any failure restores the original file intact.
+        let pid = std::process::id();
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let backup_path = parent.join(format!(".{file_name}.{pid}.{seq}.bak"));
+        std::fs::rename(destination, &backup_path)?;
+        match std::fs::rename(tmp_path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&backup_path);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = std::fs::rename(&backup_path, destination);
+                Err(err.into())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent, file_name);
+        std::fs::rename(tmp_path, destination).map_err(AppError::from)
     }
 }
 
@@ -456,8 +924,9 @@ fn ensure_pdfium(slot: &mut Option<&'static Pdfium>) -> Result<&'static Pdfium, 
 fn load_document(
     pdfium_slot: &mut Option<&'static Pdfium>,
     bytes: Vec<u8>,
-) -> Result<(PdfDocument<'static>, DocumentMeta), AppError> {
+) -> Result<(PdfDocument<'static>, DocumentMeta, Vec<u8>), AppError> {
     let pdfium = ensure_pdfium(pdfium_slot)?;
+    let source_bytes = bytes.clone();
     let document = pdfium.load_pdf_from_byte_vec(bytes, None)?;
     let page_count = usize::try_from(document.pages().len())
         .map_err(|_| AppError::Pdf("invalid page count".to_string()))?;
@@ -472,7 +941,7 @@ fn load_document(
         pages.push(PageMeta { geometry });
     }
 
-    Ok((document, DocumentMeta { pages }))
+    Ok((document, DocumentMeta { pages }, source_bytes))
 }
 
 fn read_page_geometry(page: &PdfPage<'_>, index: usize) -> Result<PageGeometry, AppError> {

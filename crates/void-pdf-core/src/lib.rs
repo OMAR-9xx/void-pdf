@@ -7,4 +7,5 @@ pub mod pdf_ops;
 pub mod pdfium;
 pub mod renderer;
 pub mod state;
+pub mod text_edit;
 pub mod zoom;

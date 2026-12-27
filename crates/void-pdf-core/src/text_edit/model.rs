@@ -1,0 +1,410 @@
+//! Domain types for Phase 4.1 text extraction and hit-testing.
+
+use serde::{Deserialize, Serialize};
+
+use crate::renderer::coords::{PageGeometry, Point, ScreenRect};
+
+/// Vertical tolerance (in PDF points) used to group spans onto the same visual line.
+const LINE_TOLERANCE_PT: f32 = 2.0;
+
+/// Deterministic identifier for an extracted text span on a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TextSpanId {
+    /// Zero-based page index within the document.
+    pub page_index: usize,
+    /// Zero-based PDFium text-object index in deterministic traversal order
+    /// (top-level page objects, recursing into Form XObjects).
+    pub object_index: usize,
+    /// Content-stream operator index (`Tj`, `TJ`, `'`, `"`) in the target stream,
+    /// when paired with the `lopdf` parser for Phase 4.2 in-place mutation.
+    pub stream_op_index: Option<usize>,
+    /// Target Form XObject indirect object id `(obj_num, gen_num)`, or `None` for
+    /// the page's `/Contents` stream.
+    #[serde(default)]
+    pub stream_obj_id: Option<(u32, u16)>,
+}
+
+/// Axis-aligned bounding box in PDF user space (points, bottom-left origin).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PdfRect {
+    pub left: f32,
+    pub bottom: f32,
+    pub right: f32,
+    pub top: f32,
+}
+
+impl PdfRect {
+    pub const fn new(left: f32, bottom: f32, right: f32, top: f32) -> Self {
+        Self {
+            left,
+            bottom,
+            right,
+            top,
+        }
+    }
+
+    /// Returns a copy with `left <= right` and `bottom <= top`.
+    pub fn normalized(self) -> Self {
+        Self {
+            left: self.left.min(self.right),
+            bottom: self.bottom.min(self.top),
+            right: self.left.max(self.right),
+            top: self.bottom.max(self.top),
+        }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.left.is_finite()
+            && self.bottom.is_finite()
+            && self.right.is_finite()
+            && self.top.is_finite()
+    }
+
+    pub fn width(self) -> f32 {
+        (self.right - self.left).abs()
+    }
+
+    pub fn height(self) -> f32 {
+        (self.top - self.bottom).abs()
+    }
+
+    pub fn area(self) -> f32 {
+        self.width() * self.height()
+    }
+
+    pub fn expanded(self, tolerance_pt: f32) -> Self {
+        let r = self.normalized();
+        let t = if tolerance_pt.is_finite() {
+            tolerance_pt.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            left: r.left - t,
+            bottom: r.bottom - t,
+            right: r.right + t,
+            top: r.top + t,
+        }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        let r = self.normalized();
+        x >= r.left && x <= r.right && y >= r.bottom && y <= r.top
+    }
+
+    /// Euclidean distance from `(x, y)` to the nearest point inside this rect (`0.0` if inside).
+    pub fn distance_to_point(self, x: f32, y: f32) -> f32 {
+        let r = self.normalized();
+        let dx = if x < r.left {
+            r.left - x
+        } else if x > r.right {
+            x - r.right
+        } else {
+            0.0
+        };
+        let dy = if y < r.bottom {
+            r.bottom - y
+        } else if y > r.top {
+            y - r.top
+        } else {
+            0.0
+        };
+        dx.hypot(dy)
+    }
+
+    /// Maps this PDF-space rect into logical screen coordinates, accounting for `/Rotate` and scale.
+    pub fn to_screen_rect(self, geometry: &PageGeometry, page_rect: ScreenRect) -> ScreenRect {
+        let p1 = geometry.pdf_to_screen_points(self.left, self.bottom, page_rect);
+        let p2 = geometry.pdf_to_screen_points(self.right, self.top, page_rect);
+        let min_x = p1.x.min(p2.x);
+        let max_x = p1.x.max(p2.x);
+        let min_y = p1.y.min(p2.y);
+        let max_y = p1.y.max(p2.y);
+        ScreenRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+
+    /// Maps a logical screen-space rect back into PDF user space (bottom-left origin).
+    pub fn from_screen_rect(
+        rect: ScreenRect,
+        geometry: &PageGeometry,
+        page_rect: ScreenRect,
+    ) -> Self {
+        let (x1, y1) = geometry.screen_points_to_pdf(Point::new(rect.x, rect.y), page_rect);
+        let (x2, y2) = geometry.screen_points_to_pdf(
+            Point::new(rect.x + rect.width, rect.y + rect.height),
+            page_rect,
+        );
+        Self::new(x1, y1, x2, y2).normalized()
+    }
+}
+
+/// Font metadata paired from PDFium and the page's PDF `/Font` resource dictionary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FontInfo {
+    /// Page resource dictionary key with leading slash (e.g. `"/F1"`), if mapped.
+    pub resource_name: Option<String>,
+    /// Font `/BaseFont` name (e.g. `"Helvetica"` or `"ABCDEF+Inter-Regular"`).
+    pub base_font: String,
+    /// Effective font size in PDF points (including vertical text/CTM scaling).
+    pub size_pt: f32,
+    /// True when `base_font` carries a six-uppercase-letter subset tag (`ABCDEF+...`).
+    pub is_subset: bool,
+    /// Resolved PDF encoding name (e.g. `"WinAnsiEncoding"`, `"Identity-H"`), if known.
+    pub encoding: Option<String>,
+    /// True when the font uses Identity-H/V, Type0/Type3, MacRoman, custom Differences, or symbolic encoding.
+    pub is_non_winansi: bool,
+    /// Whether the font program is embedded in the document, if reported.
+    pub is_embedded: Option<bool>,
+}
+
+/// Returns `true` if `name` starts with a PDF subset prefix (`ABCDEF+`).
+pub fn is_subset_font_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
+}
+
+/// Classifies whether a span can be mutated in-place with its original font in Phase 4.2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Editability {
+    /// Safe to edit directly in the content stream using the original font resource.
+    Direct,
+    /// Editable only by substituting a fallback standard or embedded font.
+    RequiresFontFallback { reason: String },
+    /// Cannot be safely edited as inline page-stream text (e.g. invisible OCR or unmapped object).
+    Unsupported { reason: String },
+}
+
+/// Single extracted text run on a page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub id: TextSpanId,
+    pub page_index: usize,
+    pub text: String,
+    pub bbox: PdfRect,
+    pub font: FontInfo,
+    pub editability: Editability,
+}
+
+/// Extracted text spans for one page in deterministic reading order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageTextMap {
+    pub page_index: usize,
+    pub spans: Vec<TextSpan>,
+}
+
+impl PageTextMap {
+    /// Constructs a `PageTextMap` sorted into deterministic reading order
+    /// (top-to-bottom in PDF space, grouping lines within `LINE_TOLERANCE_PT`, then left-to-right).
+    pub fn new(page_index: usize, mut spans: Vec<TextSpan>) -> Self {
+        sort_reading_order(&mut spans);
+        Self { page_index, spans }
+    }
+
+    /// Returns the best matching span for `pdf_point` (PDF points, bottom-left origin).
+    ///
+    /// Tie-breaking for overlapping spans:
+    /// 1. Smallest Euclidean distance to the unexpanded bbox (`0.0` for interior hits).
+    /// 2. Smallest bbox area (more specific span wins).
+    /// 3. Highest `object_index` (topmost span in PDF painter's order).
+    pub fn hit_test(&self, pdf_point: Point, tolerance_pt: f32) -> Option<&TextSpan> {
+        if !pdf_point.x.is_finite() || !pdf_point.y.is_finite() {
+            return None;
+        }
+        let tol = if tolerance_pt.is_finite() {
+            tolerance_pt.max(0.0)
+        } else {
+            0.0
+        };
+
+        let mut best: Option<(&TextSpan, f32, f32)> = None;
+        for span in &self.spans {
+            if !span.bbox.is_finite() || !span.bbox.expanded(tol).contains(pdf_point.x, pdf_point.y)
+            {
+                continue;
+            }
+            let dist = span.bbox.distance_to_point(pdf_point.x, pdf_point.y);
+            let area = span.bbox.area();
+            let is_better = match best {
+                None => true,
+                Some((prev, prev_dist, prev_area)) => dist
+                    .total_cmp(&prev_dist)
+                    .then_with(|| area.total_cmp(&prev_area))
+                    .then_with(|| prev.id.object_index.cmp(&span.id.object_index))
+                    .is_lt(),
+            };
+            if is_better {
+                best = Some((span, dist, area));
+            }
+        }
+        best.map(|(span, _, _)| span)
+    }
+}
+
+fn sort_reading_order(spans: &mut [TextSpan]) {
+    if spans.len() <= 1 {
+        return;
+    }
+
+    // First establish a strict weak ordering by baseline descending so line grouping is transitive.
+    spans.sort_by(|a, b| {
+        b.bbox
+            .bottom
+            .total_cmp(&a.bbox.bottom)
+            .then_with(|| a.bbox.left.total_cmp(&b.bbox.left))
+            .then_with(|| a.id.object_index.cmp(&b.id.object_index))
+    });
+
+    // Then sort each visual row left-to-right.
+    let mut start = 0;
+    while start < spans.len() {
+        let anchor_bottom = spans[start].bbox.bottom;
+        let mut end = start + 1;
+        while end < spans.len()
+            && (anchor_bottom - spans[end].bbox.bottom).abs() <= LINE_TOLERANCE_PT
+        {
+            end += 1;
+        }
+        spans[start..end].sort_by(|a, b| {
+            a.bbox
+                .left
+                .total_cmp(&b.bbox.left)
+                .then_with(|| a.id.object_index.cmp(&b.id.object_index))
+        });
+        start = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::coords::Rotation;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn assert_close(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    fn span(object_index: usize, text: &str, bbox: PdfRect) -> TextSpan {
+        TextSpan {
+            id: TextSpanId {
+                page_index: 0,
+                object_index,
+                stream_op_index: Some(object_index),
+                stream_obj_id: None,
+            },
+            page_index: 0,
+            text: text.to_string(),
+            bbox,
+            font: FontInfo {
+                resource_name: Some("/F1".to_string()),
+                base_font: "Helvetica".to_string(),
+                size_pt: 12.0,
+                is_subset: false,
+                encoding: Some("WinAnsiEncoding".to_string()),
+                is_non_winansi: false,
+                is_embedded: Some(false),
+            },
+            editability: Editability::Direct,
+        }
+    }
+
+    #[test]
+    fn pdf_rect_round_trips_screen_rect_across_all_rotations() -> TestResult {
+        let rotations = [
+            Rotation::None,
+            Rotation::Degrees90,
+            Rotation::Degrees180,
+            Rotation::Degrees270,
+        ];
+        let pdf_rect = PdfRect::new(80.0, 120.0, 210.0, 145.0);
+
+        for rotation in rotations {
+            let geometry = PageGeometry::new(50.0, 60.0, 200.0, 300.0, rotation)
+                .ok_or("valid geometry rejected")?;
+            let page_rect = ScreenRect::new(
+                24.0,
+                32.0,
+                geometry.display_width() * 1.5,
+                geometry.display_height() * 1.5,
+            );
+            let screen = pdf_rect.to_screen_rect(&geometry, page_rect);
+            assert!(screen.width > 0.0 && screen.height > 0.0);
+            if rotation.swaps_axes() {
+                assert_close(screen.width, pdf_rect.height() * 1.5, "swapped width");
+                assert_close(screen.height, pdf_rect.width() * 1.5, "swapped height");
+            } else {
+                assert_close(screen.width, pdf_rect.width() * 1.5, "width");
+                assert_close(screen.height, pdf_rect.height() * 1.5, "height");
+            }
+
+            let round_tripped = PdfRect::from_screen_rect(screen, &geometry, page_rect);
+            assert_close(round_tripped.left, pdf_rect.left, "left");
+            assert_close(round_tripped.bottom, pdf_rect.bottom, "bottom");
+            assert_close(round_tripped.right, pdf_rect.right, "right");
+            assert_close(round_tripped.top, pdf_rect.top, "top");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hit_test_handles_inside_tolerance_miss_and_overlap_tie_breaking() {
+        let map = PageTextMap::new(
+            0,
+            vec![
+                span(0, "outer", PdfRect::new(10.0, 10.0, 100.0, 40.0)),
+                span(1, "inner-bottom", PdfRect::new(20.0, 15.0, 60.0, 35.0)),
+                span(2, "inner-top", PdfRect::new(20.0, 15.0, 60.0, 35.0)),
+                span(3, "right", PdfRect::new(120.0, 15.0, 180.0, 35.0)),
+            ],
+        );
+
+        // Inside overlapping spans: smallest area, then highest object_index wins.
+        let hit = map.hit_test(Point::new(40.0, 25.0), 4.0);
+        assert_eq!(hit.map(|s| s.text.as_str()), Some("inner-top"));
+
+        // Inside only the outer span.
+        let hit = map.hit_test(Point::new(80.0, 25.0), 4.0);
+        assert_eq!(hit.map(|s| s.text.as_str()), Some("outer"));
+
+        // Outside by 3pt: caught by 4pt tolerance, missed by 2pt tolerance.
+        let hit = map.hit_test(Point::new(183.0, 25.0), 4.0);
+        assert_eq!(hit.map(|s| s.text.as_str()), Some("right"));
+        assert!(map.hit_test(Point::new(183.0, 25.0), 2.0).is_none());
+
+        // Far miss and non-finite point.
+        assert!(map.hit_test(Point::new(500.0, 500.0), 4.0).is_none());
+        assert!(map.hit_test(Point::new(f32::NAN, 25.0), 4.0).is_none());
+    }
+
+    #[test]
+    fn reading_order_sorts_top_to_bottom_and_left_to_right_with_line_jitter() {
+        let map = PageTextMap::new(
+            0,
+            vec![
+                span(0, "bottom-right", PdfRect::new(100.0, 50.0, 160.0, 62.0)),
+                span(1, "top-right", PdfRect::new(100.0, 201.0, 150.0, 213.0)),
+                span(2, "top-left", PdfRect::new(20.0, 200.0, 80.0, 214.0)),
+                span(3, "bottom-left", PdfRect::new(20.0, 51.0, 80.0, 63.0)),
+            ],
+        );
+        let texts: Vec<&str> = map.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["top-left", "top-right", "bottom-left", "bottom-right"]
+        );
+    }
+
+    #[test]
+    fn subset_font_prefix_detection() {
+        assert!(is_subset_font_name("ABCDEF+Inter-Regular"));
+        assert!(is_subset_font_name("XYZQWE+TimesNewRomanPSMT"));
+        assert!(!is_subset_font_name("Helvetica"));
+        assert!(!is_subset_font_name("abcdeF+Inter"));
+        assert!(!is_subset_font_name("ABCDE+Inter"));
+        assert!(!is_subset_font_name("ABCDEF+"));
+    }
+}

@@ -14,7 +14,17 @@ export type TabsAction =
   | { type: "setZoom"; docId: number; zoom: number; fitMode: FitMode }
   | { type: "setViewMode"; docId: number; viewMode: ViewMode }
   | { type: "setScroll"; docId: number; scrollOffset: ScrollOffset }
-  | { type: "setError"; docId: number; error: string | null };
+  | { type: "setError"; docId: number; error: string | null }
+  | { type: "setEditMode"; docId: number; editMode: boolean }
+  | {
+      type: "applyEditResult";
+      docId: number;
+      pageIndex: number;
+      isDirty: boolean;
+      canUndo: boolean;
+      canRedo: boolean;
+    }
+  | { type: "markSaved"; docId: number; path?: string; title?: string };
 
 export const initialTabsState: TabsState = {
   tabs: [],
@@ -46,6 +56,11 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
         viewMode: "continuous",
         scrollOffset: { x: 0, y: 0 },
         error: null,
+        editMode: false,
+        isDirty: false,
+        canUndo: false,
+        canRedo: false,
+        pageVersions: {},
       };
       return {
         tabs: [...state.tabs, nextTab],
@@ -115,6 +130,36 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       return updateTab(state, action.docId, (tab) =>
         tab.error === action.error ? tab : { ...tab, error: action.error },
       );
+
+    case "setEditMode":
+      return updateTab(state, action.docId, (tab) =>
+        tab.editMode === action.editMode ? tab : { ...tab, editMode: action.editMode },
+      );
+
+    case "applyEditResult":
+      return updateTab(state, action.docId, (tab) => {
+        const nextVersion = (tab.pageVersions[action.pageIndex] ?? 0) + 1;
+        return {
+          ...tab,
+          isDirty: action.isDirty,
+          canUndo: action.canUndo,
+          canRedo: action.canRedo,
+          error: null,
+          pageVersions: {
+            ...tab.pageVersions,
+            [action.pageIndex]: nextVersion,
+          },
+        };
+      });
+
+    case "markSaved":
+      return updateTab(state, action.docId, (tab) => ({
+        ...tab,
+        isDirty: false,
+        path: action.path ?? tab.path,
+        title: action.title ?? tab.title,
+        error: null,
+      }));
   }
 }
 

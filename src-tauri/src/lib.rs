@@ -13,7 +13,8 @@ use serde::Serialize;
 use tauri::http::{HeaderValue, Response, StatusCode, header};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use void_pdf_core::renderer::{DocId, DocumentMeta, RenderWorker};
+use void_pdf_core::renderer::{DocId, DocumentMeta, EditResult, RenderWorker};
+use void_pdf_core::text_edit::{PageTextMap, TextSpanId};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +22,8 @@ pub struct PageInfoDto {
     pub width_pt: f32,
     pub height_pt: f32,
     pub rotation: i32,
+    pub crop_left_pt: f32,
+    pub crop_bottom_pt: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -30,6 +33,13 @@ pub struct DocumentInfoDto {
     pub path: String,
     pub title: String,
     pub pages: Vec<PageInfoDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResultDto {
+    pub path: String,
+    pub title: String,
 }
 
 struct OpenDocumentRecord {
@@ -66,6 +76,8 @@ fn to_dto(doc_id: DocId, path: &Path, meta: &DocumentMeta) -> DocumentInfoDto {
             width_pt: page.geometry.display_width(),
             height_pt: page.geometry.display_height(),
             rotation: page.geometry.rotation().degrees(),
+            crop_left_pt: page.geometry.crop_left(),
+            crop_bottom_pt: page.geometry.crop_bottom(),
         })
         .collect();
     DocumentInfoDto {
@@ -73,6 +85,16 @@ fn to_dto(doc_id: DocId, path: &Path, meta: &DocumentMeta) -> DocumentInfoDto {
         path: path.display().to_string(),
         title,
         pages,
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    // Windows `canonicalize` prepends `\\?\`; strip it so UI paths and tab tooltips stay clean.
+    if cfg!(windows) {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    } else {
+        text
     }
 }
 
@@ -144,6 +166,108 @@ fn get_document_info(doc_id: DocId, state: State<'_, AppState>) -> Result<Docume
         .get(&doc_id)
         .map(|rec| rec.info.clone())
         .ok_or_else(|| format!("Document {doc_id} is not open"))
+}
+
+#[tauri::command]
+fn extract_page_text(
+    doc_id: DocId,
+    page_index: usize,
+    state: State<'_, AppState>,
+) -> Result<PageTextMap, String> {
+    state
+        .worker
+        .extract_page_text(doc_id, page_index)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn edit_text_span(
+    doc_id: DocId,
+    page_index: usize,
+    span_id: TextSpanId,
+    new_text: String,
+    state: State<'_, AppState>,
+) -> Result<EditResult, String> {
+    state
+        .worker
+        .edit_text_span(doc_id, page_index, span_id, new_text)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn undo_document(doc_id: DocId, state: State<'_, AppState>) -> Result<EditResult, String> {
+    state.worker.undo(doc_id).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn redo_document(doc_id: DocId, state: State<'_, AppState>) -> Result<EditResult, String> {
+    state.worker.redo(doc_id).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn save_document(
+    doc_id: DocId,
+    target_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SaveResultDto, String> {
+    let target = target_path.map(PathBuf::from);
+    let saved_path = state
+        .worker
+        .save_document(doc_id, target)
+        .map_err(|err| err.to_string())?;
+
+    let canonical = std::fs::canonicalize(&saved_path).unwrap_or_else(|_| saved_path.clone());
+    let new_key = canonical_key(&canonical);
+    let clean_path = display_path(&canonical);
+    let title = saved_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clean_path.clone());
+
+    if let Ok(mut guard) = state.open_docs.lock() {
+        // Remove any previous entry holding the old canonical key for this doc (or colliding with the new one).
+        let old_key = guard.get(&doc_id).map(|rec| rec.canonical_key.clone());
+        if let Some(prev) = old_key
+            && prev != new_key
+        {
+            guard.retain(|id, rec| *id == doc_id || rec.canonical_key != prev);
+        }
+        guard.retain(|id, rec| *id == doc_id || rec.canonical_key != new_key);
+        if let Some(record) = guard.get_mut(&doc_id) {
+            record.canonical_key = new_key;
+            record.info.path = clean_path.clone();
+            record.info.title = title.clone();
+        }
+    }
+
+    Ok(SaveResultDto {
+        path: clean_path,
+        title,
+    })
+}
+
+#[tauri::command]
+async fn pick_save_pdf_path(
+    app: AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file().add_filter("PDF documents", &["pdf"]);
+        if let Some(name) = default_name.filter(|n| !n.trim().is_empty()) {
+            dialog = dialog.set_file_name(&name);
+        }
+        dialog.blocking_save_file()
+    })
+    .await
+    .map_err(|err| format!("Save dialog failed: {err}"))?;
+
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|err| format!("Invalid save path: {err}"))?;
+    Ok(Some(path.display().to_string()))
 }
 
 #[tauri::command]
@@ -270,6 +394,12 @@ pub fn run() {
             close_document,
             get_document_info,
             pick_pdf_files,
+            extract_page_text,
+            edit_text_span,
+            undo_document,
+            redo_document,
+            save_document,
+            pick_save_pdf_path,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

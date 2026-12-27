@@ -6,7 +6,11 @@ import {
   Maximize2,
   Minus,
   MoveHorizontal,
+  Pencil,
   Plus,
+  Redo2,
+  Save,
+  Undo2,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { FitMode, ViewMode } from "../state/types";
@@ -20,12 +24,21 @@ interface FloatingControlPillProps {
   zoom: number;
   fitMode: FitMode;
   viewMode: ViewMode;
+  editMode: boolean;
+  editingSpanActive: boolean;
+  isDirty: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
   onGoToPage: (pageIndex: number) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onSelectZoomPreset: (preset: number) => void;
   onSelectFit: (mode: "fitWidth" | "fitPage") => void;
   onSelectViewMode: (mode: ViewMode) => void;
+  onToggleEditMode: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onSave: () => void;
 }
 
 export const FloatingControlPill = memo(function FloatingControlPill({
@@ -34,12 +47,21 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   zoom,
   fitMode,
   viewMode,
+  editMode,
+  editingSpanActive,
+  isDirty,
+  canUndo,
+  canRedo,
   onGoToPage,
   onZoomIn,
   onZoomOut,
   onSelectZoomPreset,
   onSelectFit,
   onSelectViewMode,
+  onToggleEditMode,
+  onUndo,
+  onRedo,
+  onSave,
 }: FloatingControlPillProps) {
   const [editingPage, setEditingPage] = useState(false);
   const [pageDraft, setPageDraft] = useState(String(currentPage + 1));
@@ -50,7 +72,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   const idleTimerRef = useRef<number | null>(null);
   const pinnedRef = useRef(false);
 
-  pinnedRef.current = editingPage || menuOpen || engaged;
+  pinnedRef.current = editingPage || menuOpen || engaged || editingSpanActive;
 
   const scheduleRecede = useCallback(() => {
     if (idleTimerRef.current !== null) {
@@ -94,7 +116,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   }, [editingPage, currentPage]);
 
   useEffect(() => {
-    if (menuOpen || editingPage || engaged) {
+    if (menuOpen || editingPage || engaged || editingSpanActive) {
       setReceded(false);
       if (idleTimerRef.current !== null) {
         window.clearTimeout(idleTimerRef.current);
@@ -102,7 +124,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
     } else {
       scheduleRecede();
     }
-  }, [menuOpen, editingPage, engaged, scheduleRecede]);
+  }, [menuOpen, editingPage, engaged, editingSpanActive, scheduleRecede]);
 
   const commitPage = () => {
     setEditingPage(false);
@@ -112,7 +134,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
     }
   };
 
-  const isVisible = !receded || menuOpen || editingPage || engaged;
+  const isVisible = !receded || menuOpen || editingPage || engaged || editingSpanActive;
 
   return (
     <nav
@@ -126,7 +148,10 @@ export const FloatingControlPill = memo(function FloatingControlPill({
         }
       }}
       className={[
-        "glass-surface ease-studio absolute bottom-5 left-1/2 z-40 flex h-10 -translate-x-1/2 items-center gap-0.5 rounded-full border border-border-glass px-1.5 shadow-floating transition-[opacity,transform] duration-300",
+        "glass-surface ease-studio absolute bottom-5 left-1/2 z-40 flex h-10 max-w-[calc(100vw-24px)] -translate-x-1/2 flex-nowrap items-center rounded-full border border-border-glass shadow-floating transition-[opacity,transform] duration-300",
+        editMode
+          ? "gap-0.5 px-1.5 sm:gap-1 sm:px-2"
+          : "gap-0.5 px-1.5 sm:px-2",
         isVisible ? "translate-y-0 opacity-100" : "translate-y-1.5 opacity-25 hover:opacity-100",
       ].join(" ")}
     >
@@ -140,8 +165,8 @@ export const FloatingControlPill = memo(function FloatingControlPill({
       </PillIconButton>
 
       {editingPage ? (
-        <div className="flex h-7 items-center gap-1 rounded-full bg-hover px-2 font-mono text-[12px] text-primary tabular-nums">
-          <span className="text-muted">Page</span>
+        <div className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-hover px-1.5 font-mono text-[12px] text-primary tabular-nums sm:px-2">
+          <span className="hidden text-muted sm:inline">Page</span>
           <input
             ref={inputRef}
             type="text"
@@ -157,7 +182,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
                 setEditingPage(false);
               }
             }}
-            className="w-9 bg-transparent text-center font-mono text-[12px] text-primary tabular-nums outline-none"
+            className="w-8 bg-transparent text-center font-mono text-[12px] text-primary tabular-nums outline-none sm:w-9"
           />
           <span className="text-muted">/ {pageCount}</span>
         </div>
@@ -166,9 +191,9 @@ export const FloatingControlPill = memo(function FloatingControlPill({
           type="button"
           onClick={() => setEditingPage(true)}
           title="Click to jump to a page"
-          className="flex h-7 items-center gap-1 rounded-full px-2.5 font-mono text-[12px] text-primary tabular-nums transition-colors duration-150 hover:bg-hover active:bg-pressed"
+          className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-1.5 font-mono text-[12px] text-primary tabular-nums transition-colors duration-150 hover:bg-hover active:bg-pressed sm:px-2.5"
         >
-          <span className="text-muted">Page</span>
+          <span className="hidden text-muted sm:inline">Page</span>
           <span>{currentPage + 1}</span>
           <span className="text-muted">/ {pageCount}</span>
         </button>
@@ -233,12 +258,50 @@ export const FloatingControlPill = memo(function FloatingControlPill({
           <File size={13.5} strokeWidth={1.6} aria-hidden="true" />
         )}
       </PillIconButton>
+
+      <PillDivider />
+
+      {/* Reading-first Edit Mode toggle + contextual Undo/Redo/Save controls */}
+      <PillIconButton
+        active={editMode}
+        title={editMode ? "Exit edit mode (Ctrl+E)" : "Edit text (Ctrl+E)"}
+        onClick={onToggleEditMode}
+      >
+        <Pencil size={13.5} strokeWidth={1.6} aria-hidden="true" />
+      </PillIconButton>
+
+      {editMode && (
+        <>
+          <PillIconButton
+            disabled={!canUndo}
+            title="Undo (Ctrl+Z)"
+            onClick={onUndo}
+          >
+            <Undo2 size={13.5} strokeWidth={1.6} aria-hidden="true" />
+          </PillIconButton>
+          <PillIconButton
+            disabled={!canRedo}
+            title="Redo (Ctrl+Y)"
+            onClick={onRedo}
+          >
+            <Redo2 size={13.5} strokeWidth={1.6} aria-hidden="true" />
+          </PillIconButton>
+          <PillIconButton
+            active={isDirty}
+            disabled={!isDirty}
+            title={isDirty ? "Save changes (Ctrl+S)" : "No unsaved changes"}
+            onClick={onSave}
+          >
+            <Save size={13.5} strokeWidth={1.6} aria-hidden="true" />
+          </PillIconButton>
+        </>
+      )}
     </nav>
   );
 });
 
 function PillDivider() {
-  return <span aria-hidden="true" className="mx-1 h-4 w-px bg-border-subtle" />;
+  return <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-border-subtle sm:mx-1" />;
 }
 
 interface PillIconButtonProps {
@@ -259,7 +322,7 @@ function PillIconButton({ active, disabled, title, onClick, children }: PillIcon
       aria-pressed={active}
       onClick={onClick}
       className={[
-        "flex h-7 w-7 items-center justify-center rounded-full transition-colors duration-150 disabled:opacity-35 disabled:hover:bg-transparent",
+        "flex h-7 w-6 shrink-0 items-center justify-center whitespace-nowrap rounded-full transition-colors duration-150 disabled:opacity-35 disabled:hover:bg-transparent sm:w-7",
         active
           ? "bg-accent-soft text-accent"
           : "text-secondary hover:bg-hover hover:text-primary active:bg-pressed",
