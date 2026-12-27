@@ -8,8 +8,8 @@
 use std::error::Error;
 
 use pdfium_render::prelude::*;
-use rust_pdf_studio::pdf_ops::{self, MergeSource, SplitMode};
-use rust_pdf_studio::pdfium::locate_library;
+use void_pdf_core::pdf_ops::{self, MergeSource, SplitMode};
+use void_pdf_core::pdfium::locate_library;
 
 mod common;
 

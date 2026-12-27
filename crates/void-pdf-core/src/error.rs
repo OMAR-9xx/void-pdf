@@ -22,6 +22,9 @@ pub enum AppError {
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("Renderer error: {0}")]
+    Renderer(String),
 }
 
 impl From<pdfium_render::prelude::PdfiumError> for AppError {

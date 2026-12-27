@@ -1,0 +1,18 @@
+[package]
+name = "void-pdf-core"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust PDF operations, rendering worker, coordinate math, and viewer state models for Void PDF."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+lopdf = "0.48.0"
+lru = "0.19.2"
+pdfium-render = "0.9.8"
+png = "0.18.1"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0.24"
+
+[lints.cargo]
+unused_dependencies = "allow"

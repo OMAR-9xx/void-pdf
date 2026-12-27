@@ -1,0 +1,349 @@
+@import "tailwindcss";
+
+/*
+ * Void PDF Semantic Design Tokens
+ * Reading-first Apple Preview + Arc aesthetic.
+ * 3-tier surface hierarchy: canvas < chrome < raised (+ translucent glass layer for HUD/drawers).
+ * Zero hard-coded colors belong inside components; themes switch via root data-theme attribute.
+ */
+
+:root,
+[data-theme="dark"] {
+  --surface-canvas: #111215;
+  --surface-chrome: #16171b;
+  --surface-raised: #22242a;
+  --surface-hover: rgba(255, 255, 255, 0.07);
+  --surface-pressed: rgba(255, 255, 255, 0.12);
+  --surface-page: #ffffff;
+
+  --surface-glass: rgba(28, 30, 36, 0.78);
+  --surface-glass-strong: rgba(30, 32, 38, 0.90);
+  --border-glass: rgba(255, 255, 255, 0.12);
+  --backdrop-blur: 16px;
+  --scrim-drop: rgba(17, 18, 21, 0.76);
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-control: rgba(255, 255, 255, 0.12);
+  --border-page: rgba(255, 255, 255, 0.10);
+
+  --text-primary: #f0f2f5;
+  --text-secondary: #aeb3be;
+  --text-muted: #8b919e;
+
+  --accent: #5291f8;
+  --accent-hover: #6aa2fa;
+  --accent-soft: rgba(82, 145, 248, 0.16);
+  --accent-fg: #0c1016;
+
+  --danger-bg: rgba(58, 24, 29, 0.92);
+  --danger-border: rgba(242, 112, 122, 0.40);
+  --danger-fg: #f9bec3;
+  --danger-solid: #d9464f;
+  --danger-solid-fg: #ffffff;
+
+  --keycap-bg: rgba(255, 255, 255, 0.06);
+  --keycap-border: rgba(255, 255, 255, 0.12);
+
+  --shadow-paper:
+    0 24px 48px -12px rgba(0, 0, 0, 0.56),
+    0 8px 20px -4px rgba(0, 0, 0, 0.36),
+    0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-floating:
+    0 16px 36px -6px rgba(0, 0, 0, 0.56),
+    0 4px 12px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-card:
+    0 18px 40px -8px rgba(0, 0, 0, 0.45),
+    0 4px 12px rgba(0, 0, 0, 0.26);
+  --shadow-menu:
+    0 12px 32px -4px rgba(0, 0, 0, 0.54),
+    0 2px 8px rgba(0, 0, 0, 0.30);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.32);
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --surface-canvas: #e8eaef;
+  --surface-chrome: #f4f5f8;
+  --surface-raised: #ffffff;
+  --surface-hover: rgba(20, 24, 32, 0.055);
+  --surface-pressed: rgba(20, 24, 32, 0.10);
+  --surface-page: #ffffff;
+
+  --surface-glass: rgba(250, 251, 253, 0.80);
+  --surface-glass-strong: rgba(255, 255, 255, 0.92);
+  --border-glass: rgba(20, 24, 32, 0.10);
+  --backdrop-blur: 16px;
+  --scrim-drop: rgba(232, 234, 239, 0.78);
+
+  --border-subtle: rgba(20, 24, 32, 0.08);
+  --border-control: rgba(20, 24, 32, 0.13);
+  --border-page: rgba(20, 24, 32, 0.09);
+
+  --text-primary: #14171f;
+  --text-secondary: #484f5e;
+  --text-muted: #626b7a;
+
+  --accent: #1d56c2;
+  --accent-hover: #1746a2;
+  --accent-soft: rgba(29, 86, 194, 0.11);
+  --accent-fg: #ffffff;
+
+  --danger-bg: rgba(253, 236, 238, 0.95);
+  --danger-border: rgba(200, 62, 74, 0.35);
+  --danger-fg: #8c1b25;
+  --danger-solid: #c93340;
+  --danger-solid-fg: #ffffff;
+
+  --keycap-bg: rgba(20, 24, 32, 0.045);
+  --keycap-border: rgba(20, 24, 32, 0.12);
+
+  --shadow-paper:
+    0 20px 44px -14px rgba(15, 23, 42, 0.20),
+    0 6px 16px -4px rgba(15, 23, 42, 0.10),
+    0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-floating:
+    0 14px 32px -6px rgba(15, 23, 42, 0.16),
+    0 4px 10px rgba(15, 23, 42, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --shadow-card:
+    0 14px 32px -8px rgba(15, 23, 42, 0.12),
+    0 2px 8px rgba(15, 23, 42, 0.05);
+  --shadow-menu:
+    0 12px 28px -4px rgba(15, 23, 42, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.06);
+
+  --scrollbar-thumb: rgba(20, 24, 32, 0.18);
+  --scrollbar-thumb-hover: rgba(20, 24, 32, 0.36);
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+
+  color-scheme: light;
+}
+
+[data-theme="high-contrast"] {
+  --surface-canvas: #000000;
+  --surface-chrome: #0a0a0a;
+  --surface-raised: #141414;
+  --surface-hover: #222222;
+  --surface-pressed: #333333;
+  --surface-page: #ffffff;
+
+  /* Solid opaque surfaces and zero blur in high-contrast mode */
+  --surface-glass: #0a0a0a;
+  --surface-glass-strong: #0a0a0a;
+  --border-glass: #ffffff;
+  --backdrop-blur: 0px;
+  --scrim-drop: rgba(0, 0, 0, 0.94);
+
+  --border-subtle: #ffffff;
+  --border-control: #ffffff;
+  --border-page: #ffffff;
+
+  --text-primary: #ffffff;
+  --text-secondary: #f2f2f2;
+  --text-muted: #d9d9d9;
+
+  --accent: #7ab0ff;
+  --accent-hover: #a0c7ff;
+  --accent-soft: #102a52;
+  --accent-fg: #000000;
+
+  --danger-bg: #2b060a;
+  --danger-border: #ff8a93;
+  --danger-fg: #ffe0e3;
+  --danger-solid: #ff4f5e;
+  --danger-solid-fg: #000000;
+
+  --keycap-bg: #141414;
+  --keycap-border: #ffffff;
+
+  --shadow-paper: 0 0 0 1px #ffffff;
+  --shadow-floating: 0 0 0 1px #ffffff;
+  --shadow-card: 0 0 0 1px #ffffff;
+  --shadow-menu: 0 0 0 1px #ffffff;
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.55);
+  --scrollbar-thumb-hover: #ffffff;
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-canvas: var(--surface-canvas);
+  --color-chrome: var(--surface-chrome);
+  --color-raised: var(--surface-raised);
+  --color-hover: var(--surface-hover);
+  --color-pressed: var(--surface-pressed);
+  --color-page: var(--surface-page);
+  --color-glass: var(--surface-glass);
+  --color-glass-strong: var(--surface-glass-strong);
+  --color-scrim-drop: var(--scrim-drop);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-control: var(--border-control);
+  --color-border-page: var(--border-page);
+  --color-border-glass: var(--border-glass);
+
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-fg: var(--accent-fg);
+
+  --color-danger-bg: var(--danger-bg);
+  --color-danger-border: var(--danger-border);
+  --color-danger-fg: var(--danger-fg);
+  --color-danger-solid: var(--danger-solid);
+  --color-danger-solid-fg: var(--danger-solid-fg);
+
+  --color-keycap-bg: var(--keycap-bg);
+  --color-keycap-border: var(--keycap-border);
+
+  --shadow-paper: var(--shadow-paper);
+  --shadow-floating: var(--shadow-floating);
+  --shadow-card: var(--shadow-card);
+  --shadow-menu: var(--shadow-menu);
+
+  --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+html {
+  /* Keep root rem at 16px so Tailwind spacing (40px top bar, 28px controls) matches the blueprint. */
+  font-size: 16px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+body {
+  font-size: 13.5px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Frosted glass helper respecting high-contrast opacity & zero blur */
+.glass-surface {
+  background-color: var(--surface-glass);
+  backdrop-filter: blur(var(--backdrop-blur));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur));
+}
+
+.glass-surface-strong {
+  background-color: var(--surface-glass-strong);
+  backdrop-filter: blur(var(--backdrop-blur));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur));
+}
+
+.ease-studio {
+  transition-timing-function: var(--ease-out-expo);
+}
+
+/* Subtle toast slide-in & popover reveal animations */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes menu-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes page-reveal {
+  from {
+    opacity: 0.72;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-toast-in {
+  animation: toast-in 200ms var(--ease-out-expo) both;
+}
+
+.animate-menu-rise {
+  animation: menu-rise 160ms var(--ease-out-expo) both;
+}
+
+.animate-page-reveal {
+  animation: page-reveal 160ms var(--ease-out-expo) both;
+}
+
+/* Slim, quiet custom scrollbars that reveal only when hovering the scroll area */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 180ms ease;
+}
+
+.quiet-scroll:hover::-webkit-scrollbar-thumb,
+.quiet-scroll:focus-within::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+.quiet-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Hide tab strip horizontal scrollbar while keeping scrollability */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}

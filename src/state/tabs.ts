@@ -1,0 +1,134 @@
+import type { DocumentInfo, DocumentTab, FitMode, ScrollOffset, ViewMode } from "./types";
+
+export interface TabsState {
+  tabs: DocumentTab[];
+  activeDocId: number | null;
+}
+
+export type TabsAction =
+  | { type: "open"; doc: DocumentInfo; initialZoom?: number }
+  | { type: "select"; docId: number }
+  | { type: "close"; docId: number }
+  | { type: "cycle"; delta: 1 | -1 }
+  | { type: "setPage"; docId: number; page: number }
+  | { type: "setZoom"; docId: number; zoom: number; fitMode: FitMode }
+  | { type: "setViewMode"; docId: number; viewMode: ViewMode }
+  | { type: "setScroll"; docId: number; scrollOffset: ScrollOffset }
+  | { type: "setError"; docId: number; error: string | null };
+
+export const initialTabsState: TabsState = {
+  tabs: [],
+  activeDocId: null,
+};
+
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, "/").toLowerCase();
+}
+
+export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
+  switch (action.type) {
+    case "open": {
+      const needle = normalizePath(action.doc.path);
+      const existing = state.tabs.find(
+        (tab) => tab.docId === action.doc.docId || normalizePath(tab.path) === needle,
+      );
+      if (existing) {
+        return { ...state, activeDocId: existing.docId };
+      }
+      const nextTab: DocumentTab = {
+        docId: action.doc.docId,
+        path: action.doc.path,
+        title: action.doc.title,
+        pages: action.doc.pages,
+        currentPage: 0,
+        zoom: action.initialZoom ?? 1.0,
+        fitMode: "fitWidth",
+        viewMode: "continuous",
+        scrollOffset: { x: 0, y: 0 },
+        error: null,
+      };
+      return {
+        tabs: [...state.tabs, nextTab],
+        activeDocId: nextTab.docId,
+      };
+    }
+
+    case "select": {
+      if (!state.tabs.some((tab) => tab.docId === action.docId)) {
+        return state;
+      }
+      return { ...state, activeDocId: action.docId };
+    }
+
+    case "close": {
+      const index = state.tabs.findIndex((tab) => tab.docId === action.docId);
+      if (index === -1) return state;
+      const tabs = state.tabs.filter((tab) => tab.docId !== action.docId);
+      if (tabs.length === 0) {
+        return { tabs: [], activeDocId: null };
+      }
+      let activeDocId = state.activeDocId;
+      if (activeDocId === action.docId) {
+        const nextIndex = Math.min(index, tabs.length - 1);
+        activeDocId = tabs[nextIndex].docId;
+      }
+      return { tabs, activeDocId };
+    }
+
+    case "cycle": {
+      if (state.tabs.length <= 1) return state;
+      const currentIdx = Math.max(
+        0,
+        state.tabs.findIndex((tab) => tab.docId === state.activeDocId),
+      );
+      const nextIdx = (currentIdx + action.delta + state.tabs.length) % state.tabs.length;
+      return { ...state, activeDocId: state.tabs[nextIdx].docId };
+    }
+
+    case "setPage":
+      return updateTab(state, action.docId, (tab) => {
+        const maxPage = Math.max(0, tab.pages.length - 1);
+        const clamped = Math.min(maxPage, Math.max(0, action.page));
+        return clamped === tab.currentPage ? tab : { ...tab, currentPage: clamped };
+      });
+
+    case "setZoom":
+      return updateTab(state, action.docId, (tab) =>
+        tab.zoom === action.zoom && tab.fitMode === action.fitMode
+          ? tab
+          : { ...tab, zoom: action.zoom, fitMode: action.fitMode },
+      );
+
+    case "setViewMode":
+      return updateTab(state, action.docId, (tab) =>
+        tab.viewMode === action.viewMode ? tab : { ...tab, viewMode: action.viewMode },
+      );
+
+    case "setScroll":
+      return updateTab(state, action.docId, (tab) =>
+        tab.scrollOffset.x === action.scrollOffset.x && tab.scrollOffset.y === action.scrollOffset.y
+          ? tab
+          : { ...tab, scrollOffset: action.scrollOffset },
+      );
+
+    case "setError":
+      return updateTab(state, action.docId, (tab) =>
+        tab.error === action.error ? tab : { ...tab, error: action.error },
+      );
+  }
+}
+
+function updateTab(
+  state: TabsState,
+  docId: number,
+  updater: (tab: DocumentTab) => DocumentTab,
+): TabsState {
+  let changed = false;
+  const tabs = state.tabs.map((tab) => {
+    if (tab.docId !== docId) return tab;
+    const next = updater(tab);
+    if (next !== tab) changed = true;
+    return next;
+  });
+  return changed ? { ...state, tabs } : state;
+}

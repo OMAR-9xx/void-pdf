@@ -6,8 +6,8 @@ mod common;
 use common::{
     distinct_page_objects, explicit_inheritable_keys, inherited_pdf, page_sizes, simple_pdf,
 };
-use rust_pdf_studio::error::AppError;
-use rust_pdf_studio::pdf_ops::{self, MergeSource, SplitMode};
+use void_pdf_core::error::AppError;
+use void_pdf_core::pdf_ops::{self, MergeSource, SplitMode};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

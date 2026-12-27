@@ -10,8 +10,9 @@ use crate::error::AppError;
 ///
 /// Lookup order:
 /// 1. `PDFIUM_PATH` — either the library file itself or a directory containing it.
-/// 2. `vendor/pdfium/bin/` under the project root (development builds).
-/// 3. The executable's directory or `pdfium/` beside it (packaged builds).
+/// 2. `vendor/pdfium/bin/` under the crate root or workspace root (development builds).
+/// 3. The executable's directory or `pdfium/` beside it (packaged builds), plus
+///    parent `vendor/pdfium/bin/` when running binaries from `target/<profile>/`.
 pub fn locate_library() -> Result<PathBuf, AppError> {
     if let Some(path) = std::env::var_os("PDFIUM_PATH") {
         let candidate = PathBuf::from(path);
@@ -27,12 +28,20 @@ pub fn locate_library() -> Result<PathBuf, AppError> {
         };
     }
 
-    let mut directories = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium/bin")];
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut directories = vec![manifest_dir.join("vendor/pdfium/bin")];
+    if let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) {
+        directories.push(workspace_root.join("vendor/pdfium/bin"));
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         directories.push(dir.to_path_buf());
         directories.push(dir.join("pdfium"));
+        // Also support running from target/debug/deps/ or target/release/.
+        for ancestor in dir.ancestors().skip(1).take(4) {
+            directories.push(ancestor.join("vendor/pdfium/bin"));
+        }
     }
 
     for dir in &directories {
@@ -41,7 +50,8 @@ pub fn locate_library() -> Result<PathBuf, AppError> {
             return Ok(library);
         }
     }
-    Err(AppError::PdfiumNotFound(library_in(&directories[0])))
+    let fallback = directories.get(1).unwrap_or(&directories[0]);
+    Err(AppError::PdfiumNotFound(library_in(fallback)))
 }
 
 fn library_in(directory: &Path) -> PathBuf {

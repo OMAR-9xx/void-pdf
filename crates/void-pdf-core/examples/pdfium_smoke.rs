@@ -7,7 +7,7 @@
 use std::error::Error;
 
 use pdfium_render::prelude::*;
-use rust_pdf_studio::pdfium::locate_library;
+use void_pdf_core::pdfium::locate_library;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let library = locate_library()?;

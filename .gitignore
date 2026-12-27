@@ -1,5 +1,7 @@
 # Build artifacts
 /target
+/dist
+/node_modules
 **/*.rs.bk
 
 # Downloaded PDFium binaries (see README.md for setup)
@@ -15,3 +17,7 @@ pdfium.lib
 Thumbs.db
 .idea/
 .vscode/
+
+opencode.json
+
+.opencode/
