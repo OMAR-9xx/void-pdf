@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
+import appLogo from "../assets/logo.png";
 import { useWindowControls } from "../hooks/useWindowControls";
 import type { DocumentTab, ThemeMode } from "../state/types";
 import { InlineSearchControl } from "./InlineSearchControl";
@@ -328,9 +329,13 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
 
           {!hasTabs && (
             <div className="pointer-events-none flex items-center gap-2 pl-1 text-[13px] font-medium tracking-tight text-secondary select-none">
-              <span className="flex h-5 w-5 items-center justify-center rounded-md bg-accent-soft text-accent">
-                <FileText size={12} strokeWidth={1.7} aria-hidden="true" />
-              </span>
+              <img
+                src={appLogo}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="h-5 w-5 shrink-0 rounded-[5px] object-cover"
+              />
               <span>Void PDF</span>
             </div>
           )}

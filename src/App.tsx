@@ -6,7 +6,10 @@ import { EmptyState } from "./components/EmptyState";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { FloatingControlPill } from "./components/FloatingControlPill";
 import { AboutModal, ReportBugModal, ShortcutsModal } from "./components/HelpModals";
+import { SelectionContextMenu } from "./components/SelectionContextMenu";
 import { SettingsModal } from "./components/SettingsModal";
+import { spanKeyFor } from "./components/TextEditOverlay";
+import type { SelectionContextMenuRequest } from "./components/TextSelectionLayer";
 import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
 import { UnifiedTopBar } from "./components/UnifiedTopBar";
 import { UnsavedChangesDialog } from "./components/UnsavedChangesDialog";
@@ -29,6 +32,7 @@ import {
 import { useTheme } from "./hooks/useTheme";
 import { createDemoDocument, isDemoMode } from "./state/demo";
 import { pdfRectToOverlayStyle } from "./state/editOverlay";
+import { copyTextToClipboard, isSpanEditable } from "./state/selection";
 import { stepSearchIndex } from "./state/search";
 import {
   readSettings,
@@ -44,6 +48,7 @@ import type {
   PageTextMap,
   ScrollOffset,
   SearchMatch,
+  TextSpan,
   TextSpanId,
   ViewMode,
 } from "./state/types";
@@ -96,6 +101,7 @@ export function App() {
   const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
   const [searchActiveIndex, setSearchActiveIndex] = useState(0);
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
+  const [contextMenu, setContextMenu] = useState<SelectionContextMenuRequest | null>(null);
   const debouncedSearchQuery = useDebouncedValue(searchQuery, 150);
 
   const reqSeqRef = useRef(0);
@@ -137,7 +143,16 @@ export function App() {
 
   useEffect(() => {
     setActiveSpanKey(null);
-  }, [tabsState.activeDocId, activeTab?.editMode]);
+    setContextMenu(null);
+  }, [tabsState.activeDocId]);
+
+  useEffect(() => {
+    if (!activeTab?.editMode) {
+      setActiveSpanKey(null);
+    } else {
+      setContextMenu(null);
+    }
+  }, [activeTab?.editMode]);
 
   const openPaths = useCallback(async (paths: string[]) => {
     if (paths.length === 0) return;
@@ -440,6 +455,41 @@ export function App() {
     setSearchActiveIndex(0);
   }, []);
 
+  const handleContextMenuRequest = useCallback((request: SelectionContextMenuRequest) => {
+    setContextMenu(request);
+  }, []);
+
+  const handleCloseContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleCopySelection = useCallback((text: string) => {
+    void copyTextToClipboard(text);
+  }, []);
+
+  const handleSearchSelection = useCallback(
+    (text: string) => {
+      const cleaned = text.trim();
+      if (!activeTab || !cleaned) return;
+      setSearchQuery(cleaned);
+      setSearchActiveIndex(0);
+      setSearchFocusSeq((prev) => prev + 1);
+    },
+    [activeTab],
+  );
+
+  const handleEditSpanFromMenu = useCallback(
+    (span: TextSpan) => {
+      if (!activeTab || !isSpanEditable(span)) return;
+      window.getSelection()?.removeAllRanges();
+      setActiveSpanKey(spanKeyFor(span.id));
+      if (!activeTab.editMode) {
+        dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: true });
+      }
+    },
+    [activeTab],
+  );
+
   const handleToolAction = useCallback((action: "split" | "merge" | "rotate" | "deletePage") => {
     const labels: Record<typeof action, string> = {
       split: "Split / Extract Pages",
@@ -637,6 +687,7 @@ export function App() {
               onRequestTextMap={handleRequestTextMap}
               onSelectSpan={setActiveSpanKey}
               onCommitSpan={handleCommitSpan}
+              onContextMenuRequest={handleContextMenuRequest}
             />
             <ThumbnailSidebar
               open={sidebarOpen}
@@ -675,6 +726,18 @@ export function App() {
       </main>
 
       <DropOverlay visible={dragHover} />
+      {contextMenu && (
+        <SelectionContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          selectedText={contextMenu.text}
+          editableSpan={isSpanEditable(contextMenu.span) ? contextMenu.span : null}
+          onCopy={handleCopySelection}
+          onSearch={handleSearchSelection}
+          onEditSpan={handleEditSpanFromMenu}
+          onClose={handleCloseContextMenu}
+        />
+      )}
       {activeModal === "settings" && (
         <SettingsModal
           theme={theme}

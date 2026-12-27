@@ -60,6 +60,8 @@
   --search-match-border: rgba(245, 194, 66, 0.55);
   --search-match-active-bg: rgba(245, 158, 11, 0.48);
   --search-match-active-border: rgba(251, 191, 36, 0.92);
+  --selection-bg: rgba(82, 145, 248, 0.34);
+  --selection-fg: #f0f2f5;
 
   --shadow-paper:
     0 24px 48px -12px rgba(0, 0, 0, 0.56),
@@ -136,6 +138,8 @@
   --search-match-border: rgba(180, 115, 18, 0.42);
   --search-match-active-bg: rgba(245, 158, 11, 0.44);
   --search-match-active-border: rgba(180, 83, 9, 0.85);
+  --selection-bg: rgba(29, 86, 194, 0.24);
+  --selection-fg: #14171f;
 
   --shadow-paper:
     0 20px 44px -14px rgba(15, 23, 42, 0.20),
@@ -213,6 +217,8 @@
   --search-match-border: #ffd24d;
   --search-match-active-bg: rgba(255, 210, 77, 0.58);
   --search-match-active-border: #ffffff;
+  --selection-bg: rgba(122, 176, 255, 0.62);
+  --selection-fg: #000000;
 
   --shadow-paper: 0 0 0 1px #ffffff;
   --shadow-floating: 0 0 0 1px #ffffff;
@@ -277,6 +283,8 @@
   --color-search-match-border: var(--search-match-border);
   --color-search-match-active-bg: var(--search-match-active-bg);
   --color-search-match-active-border: var(--search-match-active-border);
+  --color-selection-bg: var(--selection-bg);
+  --color-selection-fg: var(--selection-fg);
 
   --shadow-paper: var(--shadow-paper);
   --shadow-floating: var(--shadow-floating);
@@ -309,6 +317,17 @@ body,
 
 body {
   font-size: 13.5px;
+}
+
+::selection {
+  background-color: var(--selection-bg);
+  color: var(--selection-fg);
+}
+
+/* Transparent text layer aligned over rendered PDF glyphs: keep selected text transparent so the crisp PDF bitmap shows through the highlight. */
+.pdf-text-layer span::selection {
+  background-color: var(--selection-bg);
+  color: transparent;
 }
 
 .tabular-nums {

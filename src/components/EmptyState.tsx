@@ -1,5 +1,5 @@
-import { FileText } from "lucide-react";
 import { memo } from "react";
+import appLogo from "../assets/logo.png";
 
 interface EmptyStateProps {
   onOpen: () => void;
@@ -15,9 +15,12 @@ export const EmptyState = memo(function EmptyState({ onOpen }: EmptyStateProps) 
   return (
     <div className="flex h-full w-full flex-col items-center justify-center bg-canvas px-6">
       <div className="flex w-full max-w-[420px] flex-col items-center text-center">
-        <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-border-subtle bg-raised text-accent shadow-card">
-          <FileText size={26} strokeWidth={1.4} aria-hidden="true" />
-        </div>
+        <img
+          src={appLogo}
+          alt="Void PDF logo"
+          draggable={false}
+          className="mb-5 h-14 w-14 rounded-2xl border border-border-subtle object-cover shadow-card"
+        />
 
         <h1 className="text-[28px] font-medium tracking-[-0.02em] text-primary">Void PDF</h1>
         <p className="mt-2 max-w-[300px] text-[14px] leading-relaxed text-secondary">

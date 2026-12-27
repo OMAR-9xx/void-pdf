@@ -1,5 +1,6 @@
-import { Check, Copy, ExternalLink, FileText } from "lucide-react";
+import { Check, Copy, ExternalLink, Github } from "lucide-react";
 import { memo, useMemo, useState } from "react";
+import appLogo from "../assets/logo.png";
 import { isTauriRuntime } from "../hooks/usePdfCommands";
 import type { ThemeMode } from "../state/types";
 import { ModalShell } from "./ModalShell";
@@ -130,9 +131,12 @@ export const AboutModal = memo(function AboutModal({ onClose }: { onClose: () =>
   return (
     <ModalShell id="about-modal-title" size="xs" onClose={onClose}>
       <div className="flex flex-col items-center px-2 pb-2 pt-1 text-center">
-        <span className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-border-subtle bg-chrome text-secondary">
-          <FileText size={20} strokeWidth={1.5} aria-hidden="true" />
-        </span>
+        <img
+          src={appLogo}
+          alt="Void PDF logo"
+          draggable={false}
+          className="mb-3 h-11 w-11 rounded-xl border border-border-subtle object-cover"
+        />
         <h2 id="about-modal-title" className="text-[14px] font-medium text-primary">
           Void PDF
         </h2>
@@ -142,6 +146,15 @@ export const AboutModal = memo(function AboutModal({ onClose }: { onClose: () =>
         <p className="mt-3 text-[11px] text-muted">
           Tauri 2 · React · Rust · PDFium · lopdf
         </p>
+        <a
+          href="https://github.com/OMAR-9xx"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-2.5 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+        >
+          <Github size={12} strokeWidth={1.6} aria-hidden="true" />
+          <span>github.com/OMAR-9xx</span>
+        </a>
       </div>
     </ModalShell>
   );

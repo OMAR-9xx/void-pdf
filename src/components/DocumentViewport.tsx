@@ -25,6 +25,10 @@ import {
   wheelDeltaToZoomFactor,
 } from "../state/zoom";
 import { TextEditOverlay } from "./TextEditOverlay";
+import {
+  TextSelectionLayer,
+  type SelectionContextMenuRequest,
+} from "./TextSelectionLayer";
 
 export interface ZoomRequest {
   seq: number;
@@ -60,6 +64,7 @@ interface DocumentViewportProps {
     spanId: TextSpanId,
     newText: string,
   ) => Promise<boolean>;
+  onContextMenuRequest: (request: SelectionContextMenuRequest) => void;
 }
 
 function touchDistance(a: Touch, b: Touch): number {
@@ -80,6 +85,7 @@ export const DocumentViewport = memo(function DocumentViewport({
   onRequestTextMap,
   onSelectSpan,
   onCommitSpan,
+  onContextMenuRequest,
 }: DocumentViewportProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 600 });
@@ -435,6 +441,7 @@ export const DocumentViewport = memo(function DocumentViewport({
             onRequestTextMap={onRequestTextMap}
             onSelectSpan={onSelectSpan}
             onCommitSpan={onCommitSpan}
+            onContextMenuRequest={onContextMenuRequest}
           />
         </div>
       </div>
@@ -482,6 +489,7 @@ export const DocumentViewport = memo(function DocumentViewport({
               onRequestTextMap={onRequestTextMap}
               onSelectSpan={onSelectSpan}
               onCommitSpan={onCommitSpan}
+              onContextMenuRequest={onContextMenuRequest}
             />
           );
         })}
@@ -517,6 +525,7 @@ interface PageCanvasProps {
     spanId: TextSpanId,
     newText: string,
   ) => Promise<boolean>;
+  onContextMenuRequest: (request: SelectionContextMenuRequest) => void;
 }
 
 /**
@@ -549,6 +558,7 @@ const PageCanvas = memo(function PageCanvas({
   onRequestTextMap,
   onSelectSpan,
   onCommitSpan,
+  onContextMenuRequest,
 }: PageCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(eager);
@@ -657,6 +667,19 @@ const PageCanvas = memo(function PageCanvas({
           onRequestTextMap={onRequestTextMap}
           onSelectSpan={onSelectSpan}
           onCommitSpan={onCommitSpan}
+        />
+      )}
+      {!editMode && (inView || eager) && (
+        <TextSelectionLayer
+          docId={docId}
+          pageIndex={pageIndex}
+          page={page}
+          pageVersion={pageVersion}
+          pageWidthPx={width}
+          pageHeightPx={height}
+          pageText={pageText}
+          onRequestTextMap={onRequestTextMap}
+          onContextMenuRequest={onContextMenuRequest}
         />
       )}
     </div>
