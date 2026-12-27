@@ -5,9 +5,12 @@ import { DropOverlay } from "./components/DropOverlay";
 import { EmptyState } from "./components/EmptyState";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { FloatingControlPill } from "./components/FloatingControlPill";
+import { AboutModal, ReportBugModal, ShortcutsModal } from "./components/HelpModals";
+import { SettingsModal } from "./components/SettingsModal";
 import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
 import { UnifiedTopBar } from "./components/UnifiedTopBar";
 import { UnsavedChangesDialog } from "./components/UnsavedChangesDialog";
+import { useDebouncedValue } from "./hooks/useDebouncedValue";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import {
   closeDocumentCommand,
@@ -19,11 +22,20 @@ import {
   pickSavePdfPathCommand,
   redoDocumentCommand,
   saveDocumentCommand,
+  searchDocumentCommand,
   undoDocumentCommand,
   useFileDrop,
 } from "./hooks/usePdfCommands";
 import { useTheme } from "./hooks/useTheme";
 import { createDemoDocument, isDemoMode } from "./state/demo";
+import { pdfRectToOverlayStyle } from "./state/editOverlay";
+import { stepSearchIndex } from "./state/search";
+import {
+  readSettings,
+  writeSettings,
+  zoomPrefToInitial,
+  type AppSettings,
+} from "./state/settings";
 import { initialTabsState, tabsReducer } from "./state/tabs";
 import type {
   DocumentTab,
@@ -31,6 +43,7 @@ import type {
   FitMode,
   PageTextMap,
   ScrollOffset,
+  SearchMatch,
   TextSpanId,
   ViewMode,
 } from "./state/types";
@@ -50,13 +63,21 @@ function formatError(err: unknown): string {
 }
 
 export function App() {
-  const { theme, cycleTheme } = useTheme();
-  const [tabsState, dispatch] = useReducer(tabsReducer, initialTabsState, () =>
-    isDemoMode()
-      ? tabsReducer(initialTabsState, { type: "open", doc: createDemoDocument() })
-      : initialTabsState,
+  const { theme, setTheme, cycleTheme } = useTheme();
+  const [settings, setSettings] = useState<AppSettings>(readSettings);
+  const [tabsState, dispatch] = useReducer(tabsReducer, initialTabsState, () => {
+    if (!isDemoMode()) return initialTabsState;
+    const init = zoomPrefToInitial(readSettings().defaultZoom);
+    return tabsReducer(initialTabsState, {
+      type: "open",
+      doc: createDemoDocument(),
+      initialZoom: init.zoom,
+      initialFitMode: init.fitMode,
+    });
+  });
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    isDemoMode() ? readSettings().showThumbnailsOnOpen : false,
   );
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [dragHover, setDragHover] = useState(false);
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest | null>(null);
@@ -66,6 +87,16 @@ export function App() {
   const [activeSpanKey, setActiveSpanKey] = useState<string | null>(null);
   const [pendingCloseDocId, setPendingCloseDocId] = useState<number | null>(null);
   const [savingBeforeClose, setSavingBeforeClose] = useState(false);
+
+  const [activeModal, setActiveModal] = useState<
+    "settings" | "shortcuts" | "reportBug" | "about" | null
+  >(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
+  const [searchFocusSeq, setSearchFocusSeq] = useState(0);
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 150);
 
   const reqSeqRef = useRef(0);
   // Keep live scroll offsets in a ref map so scrolling never re-renders top bar or HUD.
@@ -123,13 +154,22 @@ export function App() {
       }
       try {
         const info = await openDocumentCommand(path);
-        dispatch({ type: "open", doc: info });
+        const init = zoomPrefToInitial(settings.defaultZoom);
+        dispatch({
+          type: "open",
+          doc: info,
+          initialZoom: init.zoom,
+          initialFitMode: init.fitMode,
+        });
+        if (settings.showThumbnailsOnOpen) {
+          setSidebarOpen(true);
+        }
       } catch (err) {
         errors.push(formatError(err));
       }
     }
     setGlobalError(errors.length > 0 ? errors.join(" · ") : null);
-  }, []);
+  }, [settings]);
 
   const handleOpenFile = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -373,6 +413,103 @@ export function App() {
     setSidebarOpen((prev) => !prev);
   }, []);
 
+  const handleChangeSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    writeSettings(next);
+  }, []);
+
+  const handleFocusSearch = useCallback(() => {
+    if (!activeTab) return;
+    setSearchFocusSeq((prev) => prev + 1);
+  }, [activeTab]);
+
+  const handleChangeSearchQuery = useCallback((next: string) => {
+    setSearchQuery(next);
+    setSearchActiveIndex(0);
+    if (!next.trim()) setSearchMatches([]);
+  }, []);
+
+  const handleToggleSearchCase = useCallback(() => {
+    setSearchCaseSensitive((prev) => !prev);
+    setSearchActiveIndex(0);
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    setSearchQuery("");
+    setSearchMatches([]);
+    setSearchActiveIndex(0);
+  }, []);
+
+  const handleToolAction = useCallback((action: "split" | "merge" | "rotate" | "deletePage") => {
+    const labels: Record<typeof action, string> = {
+      split: "Split / Extract Pages",
+      merge: "Merge PDFs",
+      rotate: "Rotate Current Page 90° CW",
+      deletePage: "Delete Current Page",
+    };
+    setGlobalError(`${labels[action]} is not wired to the desktop backend yet.`);
+  }, []);
+
+  const jumpToSearchMatch = useCallback(
+    (match: SearchMatch, doc: DocumentTab) => {
+      const page = doc.pages[match.page_index];
+      const firstRect = match.rects[0];
+      const yRatio =
+        page && firstRect
+          ? Math.min(1, Math.max(0, pdfRectToOverlayStyle(firstRect, page).topPct / 100))
+          : undefined;
+      reqSeqRef.current += 1;
+      setJumpRequest({
+        seq: reqSeqRef.current,
+        pageIndex: match.page_index,
+        yRatio,
+        smooth: true,
+      });
+    },
+    [],
+  );
+
+  // Native PDFium search (debounced 150ms) across the active document.
+  const activeDocId = activeTab?.docId ?? null;
+  const activePageVersionsKey = activeTab ? JSON.stringify(activeTab.pageVersions) : "";
+  useEffect(() => {
+    if (activeDocId === null || !debouncedSearchQuery.trim()) {
+      setSearchMatches([]);
+      setSearchActiveIndex(0);
+      return;
+    }
+    let cancelled = false;
+    void searchDocumentCommand(activeDocId, debouncedSearchQuery, searchCaseSensitive)
+      .then((matches) => {
+        if (cancelled) return;
+        setSearchMatches(matches);
+        setSearchActiveIndex(0);
+        const doc = tabsRef.current.find((t) => t.docId === activeDocId);
+        if (doc && matches.length > 0) {
+          jumpToSearchMatch(matches[0], doc);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          dispatch({ type: "setError", docId: activeDocId, error: formatError(err) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocId, debouncedSearchQuery, searchCaseSensitive, activePageVersionsKey, jumpToSearchMatch]);
+
+  const handleStepSearchMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (!activeTab || searchMatches.length === 0) return;
+      const nextIndex = stepSearchIndex(searchActiveIndex, delta, searchMatches.length);
+      setSearchActiveIndex(nextIndex);
+      const target = searchMatches[nextIndex];
+      if (target) jumpToSearchMatch(target, activeTab);
+    },
+    [activeTab, searchMatches, searchActiveIndex, jumpToSearchMatch],
+  );
+
   const handleDismissError = useCallback(() => {
     if (activeTab?.error) {
       dispatch({ type: "setError", docId: activeTab.docId, error: null });
@@ -397,6 +534,7 @@ export function App() {
       },
       onCycleTab: handleCycleTab,
       onToggleEditMode: handleToggleEditMode,
+      onFind: handleFocusSearch,
       onSave: handleSave,
       onSaveAs: handleSaveAs,
       onUndo: () => void handleUndo(),
@@ -428,6 +566,7 @@ export function App() {
       handleCloseTab,
       handleCycleTab,
       handleToggleEditMode,
+      handleFocusSearch,
       handleSave,
       handleSaveAs,
       handleUndo,
@@ -451,10 +590,33 @@ export function App() {
         activeDocId={tabsState.activeDocId}
         sidebarOpen={sidebarOpen}
         theme={theme}
+        editMode={activeTab?.editMode ?? false}
+        canUndo={activeTab?.canUndo ?? false}
+        canRedo={activeTab?.canRedo ?? false}
+        searchQuery={searchQuery}
+        searchCaseSensitive={searchCaseSensitive}
+        searchMatchCount={searchMatches.length}
+        searchActiveIndex={searchActiveIndex}
+        searchFocusSeq={searchFocusSeq}
         onToggleSidebar={handleToggleSidebar}
         onSelectTab={handleSelectTab}
         onCloseTab={handleCloseTab}
         onOpenFile={() => void handleOpenFile()}
+        onSave={handleSave}
+        onSaveAs={handleSaveAs}
+        onUndo={() => void handleUndo()}
+        onRedo={() => void handleRedo()}
+        onFind={handleFocusSearch}
+        onToggleEditMode={handleToggleEditMode}
+        onToolAction={handleToolAction}
+        onOpenSettings={() => setActiveModal("settings")}
+        onOpenShortcuts={() => setActiveModal("shortcuts")}
+        onOpenReportBug={() => setActiveModal("reportBug")}
+        onOpenAbout={() => setActiveModal("about")}
+        onChangeSearchQuery={handleChangeSearchQuery}
+        onToggleSearchCase={handleToggleSearchCase}
+        onStepSearchMatch={handleStepSearchMatch}
+        onClearSearch={handleClearSearch}
         onCycleTheme={cycleTheme}
       />
 
@@ -467,6 +629,8 @@ export function App() {
               jumpRequest={jumpRequest}
               pageTextByKey={pageTextByKey}
               activeSpanKey={activeSpanKey}
+              searchMatches={searchMatches}
+              activeSearchMatchIndex={searchActiveIndex}
               onSyncPage={handleSyncPage}
               onSyncZoom={handleSyncZoom}
               onSyncScroll={handleSyncScroll}
@@ -511,6 +675,20 @@ export function App() {
       </main>
 
       <DropOverlay visible={dragHover} />
+      {activeModal === "settings" && (
+        <SettingsModal
+          theme={theme}
+          settings={settings}
+          onChangeTheme={setTheme}
+          onChangeSettings={handleChangeSettings}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+      {activeModal === "shortcuts" && <ShortcutsModal onClose={() => setActiveModal(null)} />}
+      {activeModal === "reportBug" && (
+        <ReportBugModal theme={theme} onClose={() => setActiveModal(null)} />
+      )}
+      {activeModal === "about" && <AboutModal onClose={() => setActiveModal(null)} />}
       {pendingCloseTab && (
         <UnsavedChangesDialog
           fileName={pendingCloseTab.title}

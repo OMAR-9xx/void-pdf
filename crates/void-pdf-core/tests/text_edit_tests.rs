@@ -568,6 +568,77 @@ end"#;
     assert!(undone_texts.contains(&"Outer Page"));
     worker.close_document(40)?;
 
+    // 7. Native PDFium word-level search (including accented Latin characters and case sensitivity).
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let f1_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    // `è` is 0xE8 in WinAnsiEncoding.
+    let mut stream_bytes = b"BT /F1 12 Tf 72 700 Td (".to_vec();
+    stream_bytes.extend_from_slice(b"Le syst\xe8me g\xe8re chaque Syst\xe8me et syst\xe8me actif.");
+    stream_bytes.extend_from_slice(b") Tj ET");
+
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), stream_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => f1_id } },
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes)?;
+
+    worker.open_document_bytes(50, bytes)?;
+
+    // Empty and whitespace-only queries return immediately with no matches.
+    assert!(worker.search_document(50, String::new(), false)?.is_empty());
+    assert!(
+        worker
+            .search_document(50, "   ".to_string(), false)?
+            .is_empty()
+    );
+
+    let line_width = worker
+        .extract_page_text(50, 0)?
+        .spans
+        .first()
+        .ok_or("expected full line span")?
+        .bbox
+        .width();
+
+    let insensitive = worker.search_document(50, "système".to_string(), false)?;
+    assert_eq!(insensitive.len(), 3, "expected 3 matches: {insensitive:?}");
+    for (idx, m) in insensitive.iter().enumerate() {
+        assert_eq!(m.page_index, 0);
+        assert_eq!(m.match_index, idx);
+        assert!(!m.rects.is_empty());
+        let w: f32 = m.rects.iter().map(|r| r.width()).sum();
+        assert!(
+            w > 5.0 && w < line_width * 0.5,
+            "expected tight word rect width ({w}) < half line width ({line_width})"
+        );
+    }
+
+    let sensitive = worker.search_document(50, "Système".to_string(), true)?;
+    assert_eq!(sensitive.len(), 1, "expected 1 case-sensitive match");
+
+    worker.close_document(50)?;
     worker.shutdown();
     Ok(())
 }

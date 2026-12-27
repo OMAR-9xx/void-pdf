@@ -11,7 +11,7 @@ export const ErrorBanner = memo(function ErrorBanner({ message, onDismiss }: Err
   return (
     <div
       role="alert"
-      className="animate-toast-in fixed right-4 top-13 z-50 flex max-w-[420px] items-center gap-2.5 rounded-xl border border-danger-border bg-danger-bg px-3.5 py-2.5 text-[12.5px] text-danger-fg shadow-floating"
+      className="animate-toast-in fixed right-4 top-[76px] z-50 flex max-w-[420px] items-center gap-2.5 rounded-xl border border-danger-border bg-danger-bg px-3.5 py-2.5 text-[12.5px] text-danger-fg shadow-floating"
       style={{
         backdropFilter: "blur(var(--backdrop-blur))",
         WebkitBackdropFilter: "blur(var(--backdrop-blur))",

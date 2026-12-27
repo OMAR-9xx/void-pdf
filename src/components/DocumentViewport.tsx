@@ -1,7 +1,15 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { pageImageUrl } from "../hooks/usePdfCommands";
-import type { DocumentTab, PageInfo, PageTextMap, ScrollOffset, TextSpanId } from "../state/types";
+import { pdfRectToOverlayStyle } from "../state/editOverlay";
+import type {
+  DocumentTab,
+  PageInfo,
+  PageTextMap,
+  ScrollOffset,
+  SearchMatch,
+  TextSpanId,
+} from "../state/types";
 import {
   MAX_ZOOM,
   MIN_ZOOM,
@@ -28,6 +36,9 @@ export interface ZoomRequest {
 export interface JumpRequest {
   seq: number;
   pageIndex: number;
+  /** Optional vertical target within the page (`0` = top, `1` = bottom), used for search hits. */
+  yRatio?: number;
+  smooth?: boolean;
 }
 
 interface DocumentViewportProps {
@@ -36,6 +47,8 @@ interface DocumentViewportProps {
   jumpRequest: JumpRequest | null;
   pageTextByKey: Record<string, PageTextMap>;
   activeSpanKey: string | null;
+  searchMatches: SearchMatch[];
+  activeSearchMatchIndex: number;
   onSyncPage: (docId: number, page: number) => void;
   onSyncZoom: (docId: number, zoom: number, fitMode: DocumentTab["fitMode"]) => void;
   onSyncScroll: (docId: number, offset: ScrollOffset) => void;
@@ -59,6 +72,8 @@ export const DocumentViewport = memo(function DocumentViewport({
   jumpRequest,
   pageTextByKey,
   activeSpanKey,
+  searchMatches,
+  activeSearchMatchIndex,
   onSyncPage,
   onSyncZoom,
   onSyncScroll,
@@ -221,14 +236,38 @@ export const DocumentViewport = memo(function DocumentViewport({
     if (tab.viewMode === "continuous") {
       const slot = continuousLayout.slots[jumpRequest.pageIndex];
       if (slot) {
-        const y = Math.max(0, Math.round(slot.top - VIEW_MARGIN));
-        node.scrollTop = y;
+        const y =
+          jumpRequest.yRatio !== undefined
+            ? Math.max(
+                0,
+                Math.round(slot.top + slot.height * jumpRequest.yRatio - node.clientHeight * 0.35),
+              )
+            : Math.max(0, Math.round(slot.top - VIEW_MARGIN));
+        if (jumpRequest.smooth) {
+          node.scrollTo({ top: y, behavior: "smooth" });
+        } else {
+          node.scrollTop = y;
+        }
         onSyncScroll(tab.docId, { x: node.scrollLeft, y });
       }
     } else {
+      const y =
+        jumpRequest.yRatio !== undefined
+          ? Math.max(
+              0,
+              Math.round(
+                (continuousLayout.slots[jumpRequest.pageIndex]?.height ?? 0) * jumpRequest.yRatio -
+                  node.clientHeight * 0.35,
+              ),
+            )
+          : 0;
       node.scrollLeft = 0;
-      node.scrollTop = 0;
-      onSyncScroll(tab.docId, { x: 0, y: 0 });
+      if (jumpRequest.smooth) {
+        node.scrollTo({ top: y, behavior: "smooth" });
+      } else {
+        node.scrollTop = y;
+      }
+      onSyncScroll(tab.docId, { x: 0, y });
     }
     onSyncPage(tab.docId, jumpRequest.pageIndex);
   }, [jumpRequest, tab.docId, tab.viewMode, continuousLayout.slots, onSyncPage, onSyncScroll]);
@@ -383,6 +422,8 @@ export const DocumentViewport = memo(function DocumentViewport({
             editMode={tab.editMode}
             pageText={pageTextByKey[`${tab.docId}:${pageIndex}`]}
             activeSpanKey={activeSpanKey}
+            searchMatches={searchMatches}
+            activeSearchMatchIndex={activeSearchMatchIndex}
             x={x}
             y={y}
             width={width}
@@ -428,6 +469,8 @@ export const DocumentViewport = memo(function DocumentViewport({
               editMode={tab.editMode}
               pageText={pageTextByKey[`${tab.docId}:${slot.pageIndex}`]}
               activeSpanKey={activeSpanKey}
+              searchMatches={searchMatches}
+              activeSearchMatchIndex={activeSearchMatchIndex}
               x={Math.round(slot.x)}
               y={Math.round(slot.top)}
               width={Math.round(slot.width)}
@@ -456,6 +499,8 @@ interface PageCanvasProps {
   editMode: boolean;
   pageText: PageTextMap | undefined;
   activeSpanKey: string | null;
+  searchMatches: SearchMatch[];
+  activeSearchMatchIndex: number;
   x: number;
   y: number;
   width: number;
@@ -491,6 +536,8 @@ const PageCanvas = memo(function PageCanvas({
   editMode,
   pageText,
   activeSpanKey,
+  searchMatches,
+  activeSearchMatchIndex,
   x,
   y,
   width,
@@ -568,6 +615,35 @@ const PageCanvas = memo(function PageCanvas({
         <span className="text-[13px] text-muted">
           {failed ? `Page ${pageIndex + 1} could not be rendered` : `Rendering page ${pageIndex + 1}…`}
         </span>
+      )}
+      {searchMatches.length > 0 && (
+        <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+          {searchMatches.map((match) => {
+            if (match.page_index !== pageIndex) return null;
+            const isActive = match.match_index === activeSearchMatchIndex;
+            return match.rects.map((pdfRect, rectIdx) => {
+              const rect = pdfRectToOverlayStyle(pdfRect, page);
+              return (
+                <div
+                  key={`${match.match_index}:${rectIdx}`}
+                  data-testid={isActive ? "search-highlight-active" : "search-highlight"}
+                  style={{
+                    left: `${rect.leftPct}%`,
+                    top: `calc(${rect.topPct}% - 1px)`,
+                    width: `${rect.widthPct}%`,
+                    height: `calc(${rect.heightPct}% + 2px)`,
+                  }}
+                  className={[
+                    "absolute rounded-[2px] border",
+                    isActive
+                      ? "border-search-match-active-border bg-search-match-active-bg"
+                      : "border-search-match-border bg-search-match-bg",
+                  ].join(" ")}
+                />
+              );
+            });
+          })}
+        </div>
       )}
       {editMode && (inView || eager) && (
         <TextEditOverlay

@@ -1,8 +1,10 @@
+import { estimateWordRect } from "./search";
 import type {
   DocumentInfo,
   EditResult,
   PageInfo,
   PageTextMap,
+  SearchMatch,
   TextSpan,
   TextSpanId,
 } from "./types";
@@ -172,6 +174,37 @@ export function demoExtractPageText(docId: number, pageIndex: number): PageTextM
     throw new Error(`page ${pageIndex + 1} is out of range`);
   }
   return clonePageMap(page);
+}
+
+/** Lightweight word-level mock mirroring native PDFium `search_document` for `?demo=1`. */
+export function demoSearchDocument(
+  docId: number,
+  query: string,
+  caseSensitive: boolean,
+): SearchMatch[] {
+  if (!query.trim()) return [];
+  const state = getDemoState(docId);
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const matches: SearchMatch[] = [];
+
+  for (let pageIndex = 0; pageIndex < state.pages.length; pageIndex += 1) {
+    const page = state.pages[pageIndex];
+    for (const span of page.spans) {
+      const haystack = caseSensitive ? span.text : span.text.toLowerCase();
+      let fromIndex = 0;
+      while (fromIndex <= haystack.length - needle.length) {
+        const hit = haystack.indexOf(needle, fromIndex);
+        if (hit === -1) break;
+        matches.push({
+          page_index: pageIndex,
+          rects: [estimateWordRect(span.text, span.bbox, hit, hit + needle.length)],
+          match_index: matches.length,
+        });
+        fromIndex = hit + Math.max(1, needle.length);
+      }
+    }
+  }
+  return matches;
 }
 
 export function demoEditTextSpan(

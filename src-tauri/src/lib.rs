@@ -14,7 +14,7 @@ use tauri::http::{HeaderValue, Response, StatusCode, header};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use void_pdf_core::renderer::{DocId, DocumentMeta, EditResult, RenderWorker};
-use void_pdf_core::text_edit::{PageTextMap, TextSpanId};
+use void_pdf_core::text_edit::{PageTextMap, SearchMatch, TextSpanId};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +177,19 @@ fn extract_page_text(
     state
         .worker
         .extract_page_text(doc_id, page_index)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn search_document(
+    doc_id: DocId,
+    query: String,
+    case_sensitive: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<SearchMatch>, String> {
+    state
+        .worker
+        .search_document(doc_id, query, case_sensitive)
         .map_err(|err| err.to_string())
 }
 
@@ -395,6 +408,7 @@ pub fn run() {
             get_document_info,
             pick_pdf_files,
             extract_page_text,
+            search_document,
             edit_text_span,
             undo_document,
             redo_document,

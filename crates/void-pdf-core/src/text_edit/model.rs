@@ -186,10 +186,76 @@ pub struct TextSpan {
 }
 
 /// Extracted text spans for one page in deterministic reading order.
+/// Refreshed page text map returned for one page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageTextMap {
     pub page_index: usize,
     pub spans: Vec<TextSpan>,
+}
+
+/// One native PDFium search hit (may span multiple lines via `rects`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub page_index: usize,
+    pub rects: Vec<PdfRect>,
+    pub match_index: usize,
+}
+
+/// Merges adjacent/overlapping fragments that belong to the same visual text line
+/// into a single union rectangle, keeping separate rects only across line wraps.
+///
+/// Operates in unrotated PDF user space so `/Rotate` pages are handled consistently
+/// once transformed for display.
+pub fn merge_same_line_rects(rects: Vec<PdfRect>) -> Vec<PdfRect> {
+    let mut groups: Vec<PdfRect> = Vec::with_capacity(rects.len());
+
+    for raw in rects {
+        let r = raw.normalized();
+        if !r.is_finite() || r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        groups.push(r);
+    }
+
+    if groups.len() <= 1 {
+        return groups;
+    }
+
+    // Sort top-to-bottom then left-to-right so lines stay in reading order.
+    groups.sort_by(|a, b| {
+        b.top
+            .total_cmp(&a.top)
+            .then_with(|| a.left.total_cmp(&b.left))
+    });
+
+    let mut merged: Vec<PdfRect> = Vec::with_capacity(groups.len());
+    for rect in groups {
+        if let Some(target) = merged.iter_mut().find(|g| rects_share_line(**g, rect)) {
+            *target = PdfRect::new(
+                target.left.min(rect.left),
+                target.bottom.min(rect.bottom),
+                target.right.max(rect.right),
+                target.top.max(rect.top),
+            );
+        } else {
+            merged.push(rect);
+        }
+    }
+
+    merged
+}
+
+fn rects_share_line(a: PdfRect, b: PdfRect) -> bool {
+    let max_h = a.height().max(b.height());
+    let vertical_overlap = a.top.min(b.top) - a.bottom.max(b.bottom);
+    let cy_a = (a.bottom + a.top) * 0.5;
+    let cy_b = (b.bottom + b.top) * 0.5;
+    let same_row = vertical_overlap > 0.0 || (cy_a - cy_b).abs() <= 0.6 * max_h;
+    if !same_row {
+        return false;
+    }
+    let horizontal_gap = a.left.max(b.left) - a.right.min(b.right);
+    horizontal_gap <= (0.8 * max_h).max(2.0)
 }
 
 impl PageTextMap {
@@ -406,5 +472,29 @@ mod tests {
         assert!(!is_subset_font_name("abcdeF+Inter"));
         assert!(!is_subset_font_name("ABCDE+Inter"));
         assert!(!is_subset_font_name("ABCDEF+"));
+    }
+
+    #[test]
+    fn merge_same_line_rects_unions_fragments_and_preserves_line_wraps() {
+        // 3 kerned/accented fragments on one line with different heights (`y`, `è`, `me`).
+        let single_word = merge_same_line_rects(vec![
+            PdfRect::new(100.0, 697.0, 106.0, 706.0), // descender `y`
+            PdfRect::new(106.2, 700.0, 112.5, 712.5), // taller accented `è`
+            PdfRect::new(112.8, 700.0, 129.0, 708.5), // shorter `me`
+        ]);
+        assert_eq!(single_word.len(), 1);
+        assert_eq!(single_word[0], PdfRect::new(100.0, 697.0, 129.0, 712.5));
+
+        // 2-line wrapped match stays as 2 separate rects.
+        let wrapped = merge_same_line_rects(vec![
+            PdfRect::new(420.0, 700.0, 480.0, 712.0),
+            PdfRect::new(72.0, 682.0, 120.0, 694.0),
+        ]);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0], PdfRect::new(420.0, 700.0, 480.0, 712.0));
+        assert_eq!(wrapped[1], PdfRect::new(72.0, 682.0, 120.0, 694.0));
+
+        // Degenerate rects are dropped cleanly.
+        assert!(merge_same_line_rects(vec![PdfRect::new(10.0, 10.0, 10.0, 20.0)]).is_empty());
     }
 }

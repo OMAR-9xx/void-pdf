@@ -8,6 +8,7 @@ interface ShortcutHandlers {
   onCloseTab: () => void;
   onCycleTab: (delta: 1 | -1) => void;
   onToggleEditMode: () => void;
+  onFind: () => void;
   onSave: () => void;
   onSaveAs: () => void;
   onUndo: () => void;
@@ -61,6 +62,11 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
         return;
       }
 
+      if (handlers.hasDoc && mod && lower === "f") {
+        event.preventDefault();
+        handlers.onFind();
+        return;
+      }
       if (handlers.hasDoc && mod && lower === "e") {
         event.preventDefault();
         handlers.onToggleEditMode();

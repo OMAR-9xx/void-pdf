@@ -19,14 +19,15 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use pdfium_render::prelude::{
-    PdfColor, PdfDocument, PdfPage, PdfPageIndex, PdfPageRenderRotation, PdfRenderConfig, Pdfium,
+    PdfColor, PdfDocument, PdfPage, PdfPageIndex, PdfPageRenderRotation, PdfRenderConfig,
+    PdfSearchDirection, PdfSearchOptions, Pdfium,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::text_edit::{
-    EditHistory, PageTextMap, TextSpanId, apply_text_edit,
-    extract_page_text as extract_page_text_map, replace_stream_content,
+    EditHistory, PageTextMap, PdfRect, SearchMatch, TextSpanId, apply_text_edit,
+    extract_page_text as extract_page_text_map, merge_same_line_rects, replace_stream_content,
 };
 
 use super::cache::{
@@ -108,6 +109,12 @@ enum WorkerCommand {
         doc_id: DocId,
         page_index: usize,
         reply: Sender<Result<PageTextMap, AppError>>,
+    },
+    SearchDocument {
+        doc_id: DocId,
+        query: String,
+        case_sensitive: bool,
+        reply: Sender<Result<Vec<SearchMatch>, AppError>>,
     },
     EditTextSpan {
         doc_id: DocId,
@@ -305,6 +312,27 @@ impl RenderWorker {
         self.send(WorkerCommand::ExtractPageText {
             doc_id,
             page_index,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Searches every page of `doc_id` with PDFium's native text search engine and returns
+    /// tight word/segment bounding boxes in PDF user-space points.
+    pub fn search_document(
+        &self,
+        doc_id: DocId,
+        query: String,
+        case_sensitive: bool,
+    ) -> Result<Vec<SearchMatch>, AppError> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::SearchDocument {
+            doc_id,
+            query,
+            case_sensitive,
             reply: tx,
         })?;
         self.recv(rx)?
@@ -542,6 +570,20 @@ fn worker_main(
                 };
                 let _ = reply.send(result);
             }
+            WorkerCommand::SearchDocument {
+                doc_id,
+                query,
+                case_sensitive,
+                reply,
+            } => {
+                let result = match documents.get(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => search_entry_document(entry, &query, case_sensitive),
+                };
+                let _ = reply.send(result);
+            }
             WorkerCommand::EditTextSpan {
                 doc_id,
                 page_index,
@@ -678,6 +720,87 @@ fn extract_text_from_entry(
     }
     let page = entry.doc.pages().get(page_index as PdfPageIndex)?;
     extract_page_text_map(&page, page_index, entry.lopdf_doc.as_ref())
+}
+
+fn search_entry_document(
+    entry: &OpenEntry,
+    query: &str,
+    case_sensitive: bool,
+) -> Result<Vec<SearchMatch>, AppError> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = PdfSearchOptions::new().match_case(case_sensitive);
+    let page_count = usize::try_from(entry.doc.pages().len())
+        .map_err(|_| AppError::Pdf("invalid page count".to_string()))?;
+    let mut matches = Vec::new();
+
+    for page_index in 0..page_count {
+        let page = entry.doc.pages().get(page_index as PdfPageIndex)?;
+        let Ok(text) = page.text() else {
+            continue;
+        };
+        let Ok(search) = text.search(query, &options) else {
+            continue;
+        };
+        for segments in search.iter(PdfSearchDirection::SearchForward) {
+            let mut raw_rects = Vec::new();
+            for seg in segments.iter() {
+                let b = seg.bounds();
+                let rect = PdfRect::new(
+                    b.left().value,
+                    b.bottom().value,
+                    b.right().value,
+                    b.top().value,
+                )
+                .normalized();
+                if rect.is_finite() && rect.width() > 0.0 && rect.height() > 0.0 {
+                    raw_rects.push(rect);
+                } else if let Ok(chars) = seg.chars() {
+                    // Fall back to loose glyph bounds when PDFium emits a degenerate segment rect.
+                    let mut union: Option<PdfRect> = None;
+                    for ch in chars.iter() {
+                        let Ok(cb) = ch.loose_bounds() else {
+                            continue;
+                        };
+                        let cr = PdfRect::new(
+                            cb.left().value,
+                            cb.bottom().value,
+                            cb.right().value,
+                            cb.top().value,
+                        )
+                        .normalized();
+                        if !cr.is_finite() || cr.width() <= 0.0 || cr.height() <= 0.0 {
+                            continue;
+                        }
+                        union = Some(match union {
+                            None => cr,
+                            Some(u) => PdfRect::new(
+                                u.left.min(cr.left),
+                                u.bottom.min(cr.bottom),
+                                u.right.max(cr.right),
+                                u.top.max(cr.top),
+                            ),
+                        });
+                    }
+                    if let Some(u) = union {
+                        raw_rects.push(u);
+                    }
+                }
+            }
+            let rects = merge_same_line_rects(raw_rects);
+            if !rects.is_empty() {
+                let match_index = matches.len();
+                matches.push(SearchMatch {
+                    page_index,
+                    rects,
+                    match_index,
+                });
+            }
+        }
+    }
+
+    Ok(matches)
 }
 
 #[allow(clippy::too_many_arguments)]

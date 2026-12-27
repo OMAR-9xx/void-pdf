@@ -56,6 +56,10 @@
   --badge-fallback-fg: #ffd584;
   --dirty-dot: #5291f8;
   --scrim-modal: rgba(8, 10, 14, 0.56);
+  --search-match-bg: rgba(245, 194, 66, 0.28);
+  --search-match-border: rgba(245, 194, 66, 0.55);
+  --search-match-active-bg: rgba(245, 158, 11, 0.48);
+  --search-match-active-border: rgba(251, 191, 36, 0.92);
 
   --shadow-paper:
     0 24px 48px -12px rgba(0, 0, 0, 0.56),
@@ -128,6 +132,10 @@
   --badge-fallback-fg: #7c4806;
   --dirty-dot: #1d56c2;
   --scrim-modal: rgba(15, 23, 42, 0.28);
+  --search-match-bg: rgba(234, 179, 8, 0.26);
+  --search-match-border: rgba(180, 115, 18, 0.42);
+  --search-match-active-bg: rgba(245, 158, 11, 0.44);
+  --search-match-active-border: rgba(180, 83, 9, 0.85);
 
   --shadow-paper:
     0 20px 44px -14px rgba(15, 23, 42, 0.20),
@@ -201,6 +209,10 @@
   --badge-fallback-fg: #ffd24d;
   --dirty-dot: #7ab0ff;
   --scrim-modal: rgba(0, 0, 0, 0.82);
+  --search-match-bg: rgba(255, 210, 77, 0.32);
+  --search-match-border: #ffd24d;
+  --search-match-active-bg: rgba(255, 210, 77, 0.58);
+  --search-match-active-border: #ffffff;
 
   --shadow-paper: 0 0 0 1px #ffffff;
   --shadow-floating: 0 0 0 1px #ffffff;
@@ -261,6 +273,10 @@
   --color-badge-fallback-fg: var(--badge-fallback-fg);
   --color-dirty-dot: var(--dirty-dot);
   --color-scrim-modal: var(--scrim-modal);
+  --color-search-match-bg: var(--search-match-bg);
+  --color-search-match-border: var(--search-match-border);
+  --color-search-match-active-bg: var(--search-match-active-bg);
+  --color-search-match-active-border: var(--search-match-active-border);
 
   --shadow-paper: var(--shadow-paper);
   --shadow-floating: var(--shadow-floating);

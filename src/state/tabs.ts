@@ -6,7 +6,7 @@ export interface TabsState {
 }
 
 export type TabsAction =
-  | { type: "open"; doc: DocumentInfo; initialZoom?: number }
+  | { type: "open"; doc: DocumentInfo; initialZoom?: number; initialFitMode?: FitMode }
   | { type: "select"; docId: number }
   | { type: "close"; docId: number }
   | { type: "cycle"; delta: 1 | -1 }
@@ -52,7 +52,7 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
         pages: action.doc.pages,
         currentPage: 0,
         zoom: action.initialZoom ?? 1.0,
-        fitMode: "fitWidth",
+        fitMode: action.initialFitMode ?? "fitWidth",
         viewMode: "continuous",
         scrollOffset: { x: 0, y: 0 },
         error: null,

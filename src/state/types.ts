@@ -72,6 +72,12 @@ export interface PageTextMap {
   spans: TextSpan[];
 }
 
+export interface SearchMatch {
+  page_index: number;
+  rects: PdfRect[];
+  match_index: number;
+}
+
 export interface EditResult {
   page_index: number;
   page_text: PageTextMap;

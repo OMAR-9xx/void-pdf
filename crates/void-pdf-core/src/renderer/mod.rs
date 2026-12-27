@@ -5,6 +5,7 @@ pub mod cache;
 pub mod coords;
 pub mod worker;
 
+pub use crate::text_edit::SearchMatch;
 pub use cache::{
     BitmapCache, CacheKey, PAGE_BUFFER, PAGE_CACHE_BYTES, PAGE_CACHE_ENTRIES, RenderedPng,
     THUMBNAIL_CACHE_BYTES, THUMBNAIL_CACHE_ENTRIES, buffered_page_range,

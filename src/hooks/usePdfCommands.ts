@@ -7,6 +7,7 @@ import {
   demoPageImageUrl,
   demoRedo,
   demoSaveDocument,
+  demoSearchDocument,
   demoUndo,
   isDemoMode,
 } from "../state/demo";
@@ -15,6 +16,7 @@ import type {
   EditResult,
   PageTextMap,
   SaveResult,
+  SearchMatch,
   TextSpanId,
 } from "../state/types";
 
@@ -72,6 +74,18 @@ export async function extractPageTextCommand(
     return demoExtractPageText(docId, pageIndex);
   }
   return invoke<PageTextMap>("extract_page_text", { docId, pageIndex });
+}
+
+export async function searchDocumentCommand(
+  docId: number,
+  query: string,
+  caseSensitive: boolean,
+): Promise<SearchMatch[]> {
+  if (!query.trim()) return [];
+  if (isDemoMode()) {
+    return demoSearchDocument(docId, query, caseSensitive);
+  }
+  return invoke<SearchMatch[]>("search_document", { docId, query, caseSensitive });
 }
 
 export async function editTextSpanCommand(
