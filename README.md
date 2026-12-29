@@ -159,7 +159,7 @@ void-pdf/
 
 ### Run in Development
 ```bash
-git clone [https://github.com/OMAR-9xx/void-pdf.git](https://github.com/OMAR-9xx/void-pdf.git)
+git clone https://github.com/OMAR-9xx/void-pdf.git
 cd void-pdf
 npm install
 npm run tauri dev
