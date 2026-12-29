@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a crash, rendering glitch, or unexpected behavior in Void PDF
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing **Void PDF**! Clear repro steps help us fix edge cases fast.
+
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: One-line description of what went wrong.
+      placeholder: e.g., Text edit shifts vertically on rotated landscape page
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Void PDF version
+      description: Check Help → About or the installer filename.
+      value: v1.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows version
+      options:
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+
+  - type: dropdown
+    id: installer_type
+    attributes:
+      label: Installer type
+      options:
+        - NSIS .exe
+        - MSI
+        - Built from source
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Open PDF
+        2. Toggle Edit Mode (Ctrl+E)
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What should have happened, and what actually happened?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: sample_pdf
+    attributes:
+      label: Sample PDF
+      description: Drag and drop a sample/redacted PDF into the comment below if you can share one.
+      options:
+        - label: I can attach a sample or redacted PDF that reproduces this issue
+          required: false

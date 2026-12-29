@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/OMAR-9xx/void-pdf/releases/latest"><img src="https://img.shields.io/github/v/release/OMAR-9xx/void-pdf?style=for-the-badge&color=5291F8" alt="Latest Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Built%20With-Rust%20%2B%20Tauri%202-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust + Tauri 2">
 </p>
@@ -52,8 +52,8 @@ Everyday PDF work on Windows usually forces a bad trade-off:
 
 | | Void PDF | Browser PDF Viewer | Traditional Desktop Suites |
 |---|---|---|---|
-| **Installer Size** | **~6 MB** (NSIS) / **~8.4 MB** (MSI) | Built-in | 300 MB – 1+ GB |
-| **Editing & Annotations** | Real content-stream text edits, 3 font families (Bold/Italic), custom RGB, `/Annots` | Read-only / basic ink | Paywalled behind subscriptions|
+| **Installer Size** | **~6.3 MB** (NSIS) / **~9.3 MB** (MSI) | Built-in | 300 MB – 1+ GB |
+| **Editing & Annotations** | Real content-stream text edits, 3 font families (Bold/Italic), custom RGB, `/Annots` | Read-only / basic ink | Paywalled behind subscriptions |
 | **Page Organization** | Rotate, delete, drag-reorder, split, merge | None | Paywalled |
 | **Scanned PDF OCR** | Built-in offline Windows WinRT OCR (zero extra download) | None | Paid add-on / heavy install |
 | **Privacy** | **100% offline** — files never leave your PC | Local | Cloud sync & telemetry |
@@ -67,7 +67,7 @@ Everyday PDF work on Windows usually forces a bad trade-off:
 |---|---|
 | **Reading & Navigation** | Multi-tab workspace, smooth 60fps cursor-anchored zoom, Single & Two-Page spread view, Thumbnails & Outline/Bookmarks sidebar, and clickable PDF links (external & internal). |
 | **Search & Selection** | Native PDFium word-level search (`Ctrl+F`) with clean merged highlights, plus Reading-Mode drag/double-click selection (`Ctrl+C`) and a frosted-glass right-click menu (**Copy**, **Search**, **Highlight**, **Underline**, **Edit This Text**). |
-| **Live Text Editing** | Edit existing PDF text directly in the content stream or insert new text boxes with 3 Standard-14 font families (Sans, Serif, Mono + **Bold** / *Italic*), custom point sizes (`6–144 pt`), full RGB color picker, and multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`). |
+| **Live Text Editing** | Edit existing PDF text directly in the content stream or insert new text boxes with 3 built-in PDF font families—Helvetica (Sans), Times New Roman (Serif), and Courier (Mono)—plus **Bold** / *Italic* (12 Standard-14 variants), custom point sizes (`6–144 pt`), full RGB color picker, and multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`). |
 | **ISO Markup Annotations** | Highlight, Underline, and Strikethrough with curated swatches or any custom RGB color—written as standards-compliant `/Annots` that render identically in Adobe, Chrome, Edge, and Preview, with click/right-click removal. |
 | **Page Organizer & Tools** | Rotate (`90°/180°/270°`), delete, and drag-and-drop reorder pages live in the sidebar; split/extract custom page ranges (`1-3, 5, 8-10`); merge multiple PDFs; export pages as high-DPI PNGs; and print chrome-free (`Ctrl+P`). |
 | **Windows Integration** | Native `.pdf` file association (double-click any PDF in Explorer to open directly in Void PDF), drag-and-drop onto the window, Recent Files list, per-file remembered scroll/zoom, and optional session restore on launch. |
@@ -94,7 +94,7 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/OMAR-9xx
 
 | Installer | Best For |
 |---|---|
-| `Void PDF_1.0.0_x64-setup.exe` (~6.3MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
+| `Void PDF_1.0.0_x64-setup.exe` (~6.3 MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
 | `Void PDF_1.0.0_x64_en-US.msi` (~9.3 MB) | Enterprise / MSI deployment |
 
 `pdfium.dll` is bundled inside the installer—no extra runtimes or dependencies required.
@@ -189,4 +189,4 @@ Bug reports, edge-case PDFs, and feature suggestions are welcome via [GitHub Iss
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE-MIT).

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: v1.0.0 Feedback Megathread
+    url: https://github.com/OMAR-9xx/void-pdf/issues?q=is%3Aissue+%22%5Bv1.0.0%5D+Feedback%22
+    about: Share quick impressions, weird PDFs, and general feedback in the pinned megathread
