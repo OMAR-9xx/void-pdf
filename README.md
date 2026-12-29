@@ -53,7 +53,7 @@ Everyday PDF work on Windows usually forces a bad trade-off:
 | | Void PDF | Browser PDF Viewer | Traditional Desktop Suites |
 |---|---|---|---|
 | **Installer Size** | **~6 MB** (NSIS) / **~8.4 MB** (MSI) | Built-in | 300 MB – 1+ GB |
-| **Editing & Annotations** | Real content-stream text edits, 12 fonts, custom RGB, `/Annots` | Read-only / basic ink | Paywalled behind subscriptions |
+| **Editing & Annotations** | Real content-stream text edits, 3 font families (Bold/Italic), custom RGB, `/Annots` | Read-only / basic ink | Paywalled behind subscriptions|
 | **Page Organization** | Rotate, delete, drag-reorder, split, merge | None | Paywalled |
 | **Scanned PDF OCR** | Built-in offline Windows WinRT OCR (zero extra download) | None | Paid add-on / heavy install |
 | **Privacy** | **100% offline** — files never leave your PC | Local | Cloud sync & telemetry |
@@ -67,7 +67,7 @@ Everyday PDF work on Windows usually forces a bad trade-off:
 |---|---|
 | **Reading & Navigation** | Multi-tab workspace, smooth 60fps cursor-anchored zoom, Single & Two-Page spread view, Thumbnails & Outline/Bookmarks sidebar, and clickable PDF links (external & internal). |
 | **Search & Selection** | Native PDFium word-level search (`Ctrl+F`) with clean merged highlights, plus Reading-Mode drag/double-click selection (`Ctrl+C`) and a frosted-glass right-click menu (**Copy**, **Search**, **Highlight**, **Underline**, **Edit This Text**). |
-| **Live Text Editing** | Edit existing PDF text directly in the content stream or insert new text boxes with all 12 Standard-14 fonts (Sans, Serif, Mono + **Bold** / *Italic*), custom point sizes (`6–144 pt`), full RGB color picker, and multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`). |
+| **Live Text Editing** | Edit existing PDF text directly in the content stream or insert new text boxes with 3 Standard-14 font families (Sans, Serif, Mono + **Bold** / *Italic*), custom point sizes (`6–144 pt`), full RGB color picker, and multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`). |
 | **ISO Markup Annotations** | Highlight, Underline, and Strikethrough with curated swatches or any custom RGB color—written as standards-compliant `/Annots` that render identically in Adobe, Chrome, Edge, and Preview, with click/right-click removal. |
 | **Page Organizer & Tools** | Rotate (`90°/180°/270°`), delete, and drag-and-drop reorder pages live in the sidebar; split/extract custom page ranges (`1-3, 5, 8-10`); merge multiple PDFs; export pages as high-DPI PNGs; and print chrome-free (`Ctrl+P`). |
 | **Windows Integration** | Native `.pdf` file association (double-click any PDF in Explorer to open directly in Void PDF), drag-and-drop onto the window, Recent Files list, per-file remembered scroll/zoom, and optional session restore on launch. |
