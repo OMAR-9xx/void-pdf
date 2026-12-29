@@ -17,7 +17,9 @@ pdfium.lib
 Thumbs.db
 .idea/
 .vscode/
-
+.playwright-mcp/
+/test-results/
+/playwright-report/
 opencode.json
-
+/e2e/
 .opencode/

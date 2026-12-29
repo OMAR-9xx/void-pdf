@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  PAGE_GAP,
   VIEW_MARGIN,
   anchoredAxisScroll,
   anchoredContinuousScroll,
   anchoredSingleScroll,
   buildContinuousLayout,
+  computeFitZoom,
   exactTargetWidthPx,
   scalePercentForRender,
+  stepZoom,
   wheelDeltaToZoomFactor,
 } from "./zoom";
 
@@ -70,6 +73,23 @@ describe("zoom-anchor scroll math", () => {
     expect(exactTargetWidthPx(612, 2.0)).toBe(1224);
   });
 
+  it("fits two-page spreads to both pages plus the row gap", () => {
+    const pages = [
+      { widthPt: 600, heightPt: 800, rotation: 0 },
+      { widthPt: 600, heightPt: 800, rotation: 0 },
+    ];
+    const single = computeFitZoom(pages, "fitWidth", 1000, 700);
+    const spread = computeFitZoom(pages, "fitWidth", 1000, 700, true);
+    const usableW = 1000 - 2 * VIEW_MARGIN - 12 - PAGE_GAP;
+    expect(spread).toBeCloseTo(usableW / 1200, 5);
+    expect(spread).toBeLessThan(single);
+    // Fit page is height-limited when the viewport is tall but width-limited otherwise.
+    expect(computeFitZoom(pages, "fitPage", 1000, 1000, true)).toBeCloseTo(
+      Math.min(usableW / 1200, (1000 - 2 * VIEW_MARGIN - 12) / 800),
+      5,
+    );
+  });
+
   it("maps touchpad pinch and wheel deltas to smooth bounded zoom factors", () => {
     expect(wheelDeltaToZoomFactor(0, 0)).toBe(1.0);
     expect(wheelDeltaToZoomFactor(Number.NaN, 0)).toBe(1.0);
@@ -77,8 +97,22 @@ describe("zoom-anchor scroll math", () => {
     expect(wheelDeltaToZoomFactor(-4, 0)).toBeLessThan(1.05);
     expect(wheelDeltaToZoomFactor(4, 0)).toBeLessThan(1.0);
     expect(wheelDeltaToZoomFactor(4, 0)).toBeGreaterThan(0.95);
-    // Extreme deltas are clamped safely.
-    expect(wheelDeltaToZoomFactor(-5000, 0)).toBe(2.0);
-    expect(wheelDeltaToZoomFactor(5000, 0)).toBe(0.5);
+    expect(wheelDeltaToZoomFactor(-100, 0)).toBeCloseTo(Math.exp(0.18), 5);
+    expect(wheelDeltaToZoomFactor(-3, 1)).toBeCloseTo(Math.exp(0.0864), 5);
+    // Extreme deltas stay finite instead of overflowing.
+    expect(Number.isFinite(wheelDeltaToZoomFactor(-5000, 0))).toBe(true);
+    expect(wheelDeltaToZoomFactor(-5000, 0)).toBeGreaterThan(1.0);
+    expect(wheelDeltaToZoomFactor(5000, 0)).toBeLessThan(1.0);
+  });
+
+  it("steps zoom in/out along the geometric preset ladder", () => {
+    expect(stepZoom(1.0, 1)).toBe(1.1);
+    expect(stepZoom(1.1, 1)).toBe(1.25);
+    expect(stepZoom(1.25, 1)).toBe(1.5);
+    expect(stepZoom(1.0, -1)).toBe(0.9);
+    expect(stepZoom(0.9, -1)).toBe(0.75);
+    expect(stepZoom(0.78, 1)).toBe(0.9);
+    expect(stepZoom(0.78, -1)).toBe(0.75);
+    expect(stepZoom(4.0, 1)).toBeCloseTo(4.6, 5);
   });
 });

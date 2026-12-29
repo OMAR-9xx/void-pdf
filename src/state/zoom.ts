@@ -4,8 +4,25 @@ export const VIEW_MARGIN = 24;
 export const PAGE_GAP = 12;
 export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 8.0;
-export const ZOOM_STEP = 1.25;
-export const ZOOM_PRESETS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0] as const;
+export const ZOOM_STEP = 1.15;
+export const ZOOM_PRESETS = [
+  0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+] as const;
+export const RENDER_ZOOM_DEBOUNCE_MS = 140;
+
+/** Steps to the next/previous preset on the zoom ladder (~15% per click). */
+export function stepZoom(zoom: number, direction: 1 | -1): number {
+  const current = clampZoom(zoom);
+  const epsilon = 0.001;
+  if (direction > 0) {
+    const next = ZOOM_PRESETS.find((preset) => preset > current + epsilon);
+    return next ?? clampZoom(current * ZOOM_STEP);
+  }
+  for (let i = ZOOM_PRESETS.length - 1; i >= 0; i -= 1) {
+    if (ZOOM_PRESETS[i] < current - epsilon) return ZOOM_PRESETS[i];
+  }
+  return clampZoom(current / ZOOM_STEP);
+}
 
 export function clampZoom(zoom: number): number {
   if (!Number.isFinite(zoom)) return 1.0;
@@ -29,18 +46,26 @@ export function computeFitZoom(
   mode: "fitWidth" | "fitPage",
   viewportWidth: number,
   viewportHeight: number,
+  twoPage = false,
 ): number {
   if (pages.length === 0 || viewportWidth <= 0 || viewportHeight <= 0) {
     return 1.0;
   }
-  const maxWidth = pages.reduce((acc, p) => Math.max(acc, p.widthPt), 0);
+  let rowWidthPt = 0;
+  if (twoPage) {
+    for (let i = 0; i < pages.length; i += 2) {
+      rowWidthPt = Math.max(rowWidthPt, pages[i].widthPt + (pages[i + 1]?.widthPt ?? 0));
+    }
+  } else {
+    rowWidthPt = pages.reduce((acc, p) => Math.max(acc, p.widthPt), 0);
+  }
   const maxHeight = pages.reduce((acc, p) => Math.max(acc, p.heightPt), 0);
-  const usableW = Math.max(32, viewportWidth - 2 * VIEW_MARGIN - 12);
+  const usableW = Math.max(32, viewportWidth - 2 * VIEW_MARGIN - 12 - (twoPage ? PAGE_GAP : 0));
   const usableH = Math.max(32, viewportHeight - 2 * VIEW_MARGIN - 12);
   if (mode === "fitWidth") {
-    return clampZoom(usableW / Math.max(1, maxWidth));
+    return clampZoom(usableW / Math.max(1, rowWidthPt));
   }
-  return clampZoom(fitScale(maxWidth, maxHeight, usableW, usableH));
+  return clampZoom(fitScale(rowWidthPt, maxHeight, usableW, usableH));
 }
 
 /**
@@ -73,31 +98,78 @@ export function wheelDeltaToZoomFactor(deltaY: number, deltaMode: number): numbe
   const normalized =
     deltaMode === 1 ? deltaY * 16 : deltaMode === 2 ? deltaY * 400 : deltaY;
   // Precision touchpads emit small fractional pixel deltas (1–8px); mice emit ~100px.
-  const factor = Math.exp(-normalized * 0.008);
-  return Math.min(2.0, Math.max(0.5, factor));
+  const factor = Math.exp(-normalized * 0.0018);
+  if (!Number.isFinite(factor)) return 1.0;
+  return Math.min(1e6, Math.max(1e-6, factor));
 }
 
 export function buildContinuousLayout(
   pages: PageInfo[],
   zoom: number,
   viewportWidth: number,
+  twoPage = false,
 ): PageLayout {
-  const maxWidth = pages.reduce((acc, p) => Math.max(acc, p.widthPt * zoom), 0);
-  const contentWidth = Math.max(viewportWidth, maxWidth + 2 * VIEW_MARGIN);
+  if (!twoPage) {
+    const maxWidth = pages.reduce((acc, p) => Math.max(acc, p.widthPt * zoom), 0);
+    const contentWidth = Math.max(viewportWidth, maxWidth + 2 * VIEW_MARGIN);
+
+    const slots = [];
+    let y = VIEW_MARGIN;
+    for (let i = 0; i < pages.length; i++) {
+      const width = pages[i].widthPt * zoom;
+      const height = pages[i].heightPt * zoom;
+      slots.push({
+        pageIndex: i,
+        top: y,
+        x: Math.max(0, (contentWidth - width) / 2),
+        width,
+        height,
+      });
+      y += height + PAGE_GAP;
+    }
+
+    const contentHeight = slots.length === 0 ? 2 * VIEW_MARGIN : y - PAGE_GAP + VIEW_MARGIN;
+    return { slots, contentWidth, contentHeight };
+  }
+
+  let maxRowWidth = 0;
+  for (let i = 0; i < pages.length; i += 2) {
+    const leftW = pages[i].widthPt * zoom;
+    const rightW = i + 1 < pages.length ? pages[i + 1].widthPt * zoom : 0;
+    const rowW = rightW > 0 ? leftW + PAGE_GAP + rightW : leftW;
+    if (rowW > maxRowWidth) maxRowWidth = rowW;
+  }
+  const contentWidth = Math.max(viewportWidth, maxRowWidth + 2 * VIEW_MARGIN);
 
   const slots = [];
   let y = VIEW_MARGIN;
-  for (let i = 0; i < pages.length; i++) {
-    const width = pages[i].widthPt * zoom;
-    const height = pages[i].heightPt * zoom;
+  for (let i = 0; i < pages.length; i += 2) {
+    const leftW = pages[i].widthPt * zoom;
+    const leftH = pages[i].heightPt * zoom;
+    const hasRight = i + 1 < pages.length;
+    const rightW = hasRight ? pages[i + 1].widthPt * zoom : 0;
+    const rightH = hasRight ? pages[i + 1].heightPt * zoom : 0;
+    const rowW = hasRight ? leftW + PAGE_GAP + rightW : leftW;
+    const rowH = Math.max(leftH, rightH);
+    const startX = Math.max(VIEW_MARGIN, (contentWidth - rowW) / 2);
+
     slots.push({
       pageIndex: i,
-      top: y,
-      x: Math.max(0, (contentWidth - width) / 2),
-      width,
-      height,
+      top: y + (rowH - leftH) / 2,
+      x: startX,
+      width: leftW,
+      height: leftH,
     });
-    y += height + PAGE_GAP;
+    if (hasRight) {
+      slots.push({
+        pageIndex: i + 1,
+        top: y + (rowH - rightH) / 2,
+        x: startX + leftW + PAGE_GAP,
+        width: rightW,
+        height: rightH,
+      });
+    }
+    y += rowH + PAGE_GAP;
   }
 
   const contentHeight = slots.length === 0 ? 2 * VIEW_MARGIN : y - PAGE_GAP + VIEW_MARGIN;

@@ -1,17 +1,26 @@
 //! Runtime lookup of the PDFium shared library.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use pdfium_render::prelude::Pdfium;
 
 use crate::error::AppError;
 
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers the packaged Tauri resource directory so release builds locate bundled `pdfium.dll`.
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
+
 /// Locates the PDFium shared library without loading it.
 ///
 /// Lookup order:
 /// 1. `PDFIUM_PATH` — either the library file itself or a directory containing it.
-/// 2. `vendor/pdfium/bin/` under the crate root or workspace root (development builds).
-/// 3. The executable's directory or `pdfium/` beside it (packaged builds), plus
+/// 2. Tauri `resource_dir()` (if registered) and `resource_dir()/pdfium/`.
+/// 3. `vendor/pdfium/bin/` under the crate root or workspace root (development builds).
+/// 4. The executable's directory or `pdfium/` beside it (packaged builds), plus
 ///    parent `vendor/pdfium/bin/` when running binaries from `target/<profile>/`.
 pub fn locate_library() -> Result<PathBuf, AppError> {
     if let Some(path) = std::env::var_os("PDFIUM_PATH") {
@@ -28,8 +37,15 @@ pub fn locate_library() -> Result<PathBuf, AppError> {
         };
     }
 
+    let mut directories = Vec::new();
+    if let Some(res_dir) = RESOURCE_DIR.get() {
+        directories.push(res_dir.clone());
+        directories.push(res_dir.join("pdfium"));
+        directories.push(res_dir.join("bin"));
+    }
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut directories = vec![manifest_dir.join("vendor/pdfium/bin")];
+    directories.push(manifest_dir.join("vendor/pdfium/bin"));
     if let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) {
         directories.push(workspace_root.join("vendor/pdfium/bin"));
     }
@@ -50,8 +66,11 @@ pub fn locate_library() -> Result<PathBuf, AppError> {
             return Ok(library);
         }
     }
-    let fallback = directories.get(1).unwrap_or(&directories[0]);
-    Err(AppError::PdfiumNotFound(library_in(fallback)))
+    let fallback = directories
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."));
+    Err(AppError::PdfiumNotFound(library_in(&fallback)))
 }
 
 fn library_in(directory: &Path) -> PathBuf {

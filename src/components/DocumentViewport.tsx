@@ -1,18 +1,25 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { pageImageUrl } from "../hooks/usePdfCommands";
+import type { EditColorId, EditTool, FontFamilyId } from "../state/annotations";
 import { pdfRectToOverlayStyle } from "../state/editOverlay";
 import type {
+  AnnotationKind,
   DocumentTab,
+  PageAnnotation,
   PageInfo,
   PageTextMap,
+  PdfRect,
   ScrollOffset,
   SearchMatch,
+  TextSpan,
   TextSpanId,
+  TextStyleOverride,
 } from "../state/types";
 import {
   MAX_ZOOM,
   MIN_ZOOM,
+  RENDER_ZOOM_DEBOUNCE_MS,
   VIEW_MARGIN,
   anchoredContinuousScroll,
   anchoredSingleScroll,
@@ -22,6 +29,7 @@ import {
   exactTargetWidthPx,
   mostVisiblePage,
   scalePercentForRender,
+  stepZoom,
   wheelDeltaToZoomFactor,
 } from "../state/zoom";
 import { TextEditOverlay } from "./TextEditOverlay";
@@ -30,9 +38,15 @@ import {
   type SelectionContextMenuRequest,
 } from "./TextSelectionLayer";
 
+/** Upper bound for a single page bitmap fetch before surfacing a per-page error. */
+const PAGE_LOAD_TIMEOUT_MS = 15_000;
+
+/** Wait for scrolling to settle before firing background page text/annotation queries. */
+const PAGE_QUERY_SETTLE_MS = 180;
+
 export interface ZoomRequest {
   seq: number;
-  kind: "factor" | "preset" | "fitWidth" | "fitPage";
+  kind: "step" | "factor" | "preset" | "fitWidth" | "fitPage";
   value?: number;
   anchor?: { x: number; y: number };
 }
@@ -47,24 +61,69 @@ export interface JumpRequest {
 
 interface DocumentViewportProps {
   tab: DocumentTab;
+  /** True while a print job is being prepared: mounts every page with eager image loading. */
+  printMode: boolean;
   zoomRequest: ZoomRequest | null;
   jumpRequest: JumpRequest | null;
   pageTextByKey: Record<string, PageTextMap>;
+  pageAnnotationsByKey: Record<string, PageAnnotation[]>;
   activeSpanKey: string | null;
+  editTool: EditTool;
+  editColorId: EditColorId;
+  customColorHex: string;
+  editFontFamily: FontFamilyId;
+  editFontSize: number;
+  editBold: boolean;
+  editItalic: boolean;
   searchMatches: SearchMatch[];
   activeSearchMatchIndex: number;
   onSyncPage: (docId: number, page: number) => void;
   onSyncZoom: (docId: number, zoom: number, fitMode: DocumentTab["fitMode"]) => void;
   onSyncScroll: (docId: number, offset: ScrollOffset) => void;
-  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void;
+  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void | (() => void);
+  onRequestPageAnnotations: (docId: number, pageIndex: number, version: number) => void | (() => void);
   onSelectSpan: (spanKey: string | null) => void;
   onCommitSpan: (
     docId: number,
     pageIndex: number,
     spanId: TextSpanId,
     newText: string,
+    style?: TextStyleOverride | null,
   ) => Promise<boolean>;
+  onAddTextBox: (
+    docId: number,
+    pageIndex: number,
+    x: number,
+    y: number,
+    text: string,
+    fontFamily: string,
+    fontSize: number,
+    colorRgb: [number, number, number],
+    bold: boolean,
+    italic: boolean,
+  ) => Promise<boolean>;
+  onPickCustomColor: (hex: string) => void;
+  onQuickAnnotate: (pageIndex: number, kind: AnnotationKind, rects: PdfRect[]) => void;
   onContextMenuRequest: (request: SelectionContextMenuRequest) => void;
+  onRemoveAnnotation: (docId: number, pageIndex: number, annotation: PageAnnotation) => void;
+  onCommitOcrSpan: (
+    docId: number,
+    pageIndex: number,
+    span: TextSpan,
+    newText: string,
+    style: TextStyleOverride | null,
+    bgRgb: [number, number, number],
+  ) => Promise<boolean>;
+  onSamplePageBgColor: (
+    docId: number,
+    pageIndex: number,
+    rect: PdfRect,
+  ) => Promise<[number, number, number]>;
+  onChangeEditColor: (colorId: EditColorId) => void;
+  onChangeEditFontFamily: (family: FontFamilyId) => void;
+  onChangeEditFontSize: (size: number) => void;
+  onToggleEditBold: () => void;
+  onToggleEditItalic: () => void;
 }
 
 function touchDistance(a: Touch, b: Touch): number {
@@ -73,22 +132,44 @@ function touchDistance(a: Touch, b: Touch): number {
 
 export const DocumentViewport = memo(function DocumentViewport({
   tab,
+  printMode,
   zoomRequest,
   jumpRequest,
   pageTextByKey,
+  pageAnnotationsByKey,
   activeSpanKey,
+  editTool,
+  editColorId,
+  customColorHex,
+  editFontFamily,
+  editFontSize,
+  editBold,
+  editItalic,
   searchMatches,
   activeSearchMatchIndex,
   onSyncPage,
   onSyncZoom,
   onSyncScroll,
   onRequestTextMap,
+  onRequestPageAnnotations,
   onSelectSpan,
   onCommitSpan,
+  onAddTextBox,
+  onCommitOcrSpan,
+  onSamplePageBgColor,
+  onPickCustomColor,
+  onChangeEditColor,
+  onChangeEditFontFamily,
+  onChangeEditFontSize,
+  onToggleEditBold,
+  onToggleEditItalic,
+  onQuickAnnotate,
   onContextMenuRequest,
+  onRemoveAnnotation,
 }: DocumentViewportProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 600 });
+  const effectiveTwoPage = tab.viewLayout === "two-page" && viewportSize.width >= 720;
   const pendingScrollRef = useRef<ScrollOffset | null>(tab.scrollOffset);
   const prevZoomRef = useRef<number>(tab.zoom);
   const prevDocIdRef = useRef<number>(tab.docId);
@@ -96,17 +177,19 @@ export const DocumentViewport = memo(function DocumentViewport({
   const handledJumpSeqRef = useRef<number>(0);
   const scrollRafRef = useRef<number | null>(null);
   const pinchDistRef = useRef<number | null>(null);
+  const zoomRafRef = useRef<number | null>(null);
+  const pendingZoomFactorRef = useRef(1);
+  const pendingZoomAnchorRef = useRef<{ x: number; y: number } | undefined>(undefined);
 
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-  // Debounce high-DPI PDFium re-rasterization by 150ms while CSS scales immediately at 60fps.
-  const debouncedZoom = useDebouncedValue(tab.zoom, 150);
-  const debouncedViewport = useDebouncedValue(viewportSize, 150);
+  // `displayZoom` drives CSS layout immediately at 60fps; `renderZoom` only changes
+  // after zooming settles so PDFium is never hit while a gesture is in motion.
+  const displayZoom = tab.zoom;
+  const renderZoom = useDebouncedValue(displayZoom, RENDER_ZOOM_DEBOUNCE_MS);
   const renderScalePercent = useMemo(
-    () => scalePercentForRender(debouncedZoom, Math.max(1, dpr)),
-    [debouncedZoom, dpr],
+    () => scalePercentForRender(renderZoom, Math.max(1, dpr)),
+    [renderZoom, dpr],
   );
-  // Keep debouncedViewport referenced so resize settles trigger crisp re-rasterization.
-  void debouncedViewport;
 
   // Measure viewport dimensions with ResizeObserver.
   useLayoutEffect(() => {
@@ -127,12 +210,27 @@ export const DocumentViewport = memo(function DocumentViewport({
   // Recompute zoom cleanly whenever fitMode is active and viewport changes.
   useEffect(() => {
     if (tab.fitMode === "custom" || tab.pages.length === 0) return;
-    const fitted = computeFitZoom(tab.pages, tab.fitMode, viewportSize.width, viewportSize.height);
+    const fitted = computeFitZoom(
+      tab.pages,
+      tab.fitMode,
+      viewportSize.width,
+      viewportSize.height,
+      effectiveTwoPage,
+    );
     if (Math.abs(fitted - tab.zoom) > 0.002) {
       prevZoomRef.current = fitted;
       onSyncZoom(tab.docId, fitted, tab.fitMode);
     }
-  }, [tab.docId, tab.fitMode, tab.pages, tab.zoom, viewportSize.width, viewportSize.height, onSyncZoom]);
+  }, [
+    tab.docId,
+    tab.fitMode,
+    tab.pages,
+    tab.zoom,
+    viewportSize.width,
+    viewportSize.height,
+    effectiveTwoPage,
+    onSyncZoom,
+  ]);
 
   // Restore saved scroll offset on tab switch.
   useLayoutEffect(() => {
@@ -197,6 +295,43 @@ export const DocumentViewport = memo(function DocumentViewport({
   const applyAnchoredZoomRef = useRef(applyAnchoredZoom);
   applyAnchoredZoomRef.current = applyAnchoredZoom;
 
+  const scheduleZoomRef = useRef<
+    (factor: number, anchor?: { x: number; y: number }) => void
+  >(() => {});
+
+  // Coalesce wheel/pinch deltas into one anchored zoom update per animation frame.
+  useEffect(() => {
+    const flush = () => {
+      zoomRafRef.current = null;
+      const factor = pendingZoomFactorRef.current;
+      const anchor = pendingZoomAnchorRef.current;
+      pendingZoomFactorRef.current = 1;
+      pendingZoomAnchorRef.current = undefined;
+      if (!Number.isFinite(factor) || Math.abs(factor - 1) < 1e-5) return;
+      const next = clampZoom(prevZoomRef.current * factor);
+      applyAnchoredZoomRef.current(next, "custom", anchor);
+    };
+
+    scheduleZoomRef.current = (factor, anchor) => {
+      if (!Number.isFinite(factor) || factor <= 0) return;
+      pendingZoomFactorRef.current = Math.min(
+        1e6,
+        Math.max(1e-6, pendingZoomFactorRef.current * factor),
+      );
+      pendingZoomAnchorRef.current = anchor;
+      if (zoomRafRef.current === null) {
+        zoomRafRef.current = window.requestAnimationFrame(flush);
+      }
+    };
+
+    return () => {
+      if (zoomRafRef.current !== null) {
+        window.cancelAnimationFrame(zoomRafRef.current);
+        zoomRafRef.current = null;
+      }
+    };
+  }, []);
+
   // Process external zoom commands from Toolbar / shortcuts / ZoomMenu.
   useEffect(() => {
     if (!zoomRequest || zoomRequest.seq === handledZoomSeqRef.current) return;
@@ -208,15 +343,19 @@ export const DocumentViewport = memo(function DocumentViewport({
         zoomRequest.kind,
         viewportSize.width,
         viewportSize.height,
+        effectiveTwoPage,
       );
       applyAnchoredZoom(next, zoomRequest.kind, zoomRequest.anchor);
     } else if (zoomRequest.kind === "preset" && zoomRequest.value !== undefined) {
       applyAnchoredZoom(zoomRequest.value, "custom", zoomRequest.anchor);
+    } else if (zoomRequest.kind === "step" && zoomRequest.value !== undefined) {
+      const next = stepZoom(prevZoomRef.current, zoomRequest.value >= 0 ? 1 : -1);
+      applyAnchoredZoom(next, "custom", zoomRequest.anchor);
     } else if (zoomRequest.kind === "factor" && zoomRequest.value !== undefined) {
       const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prevZoomRef.current * zoomRequest.value));
       applyAnchoredZoom(next, "custom", zoomRequest.anchor);
     }
-  }, [zoomRequest, tab.pages, viewportSize.width, viewportSize.height, applyAnchoredZoom]);
+  }, [zoomRequest, tab.pages, viewportSize.width, viewportSize.height, effectiveTwoPage, applyAnchoredZoom]);
 
   // Apply queued anchored scroll immediately after DOM dimensions update for the new zoom.
   useLayoutEffect(() => {
@@ -228,9 +367,11 @@ export const DocumentViewport = memo(function DocumentViewport({
     node.scrollTop = target.y;
   });
 
+  // Print mode always uses a single-column layout so pages stack one per printed sheet.
+  const layoutTwoPage = printMode ? false : effectiveTwoPage;
   const continuousLayout = useMemo(
-    () => buildContinuousLayout(tab.pages, tab.zoom, viewportSize.width),
-    [tab.pages, tab.zoom, viewportSize.width],
+    () => buildContinuousLayout(tab.pages, displayZoom, viewportSize.width, layoutTwoPage),
+    [tab.pages, displayZoom, viewportSize.width, layoutTwoPage],
   );
 
   // Process page jump commands (sidebar click, prev/next, Home/End, page input).
@@ -278,10 +419,13 @@ export const DocumentViewport = memo(function DocumentViewport({
     onSyncPage(tab.docId, jumpRequest.pageIndex);
   }, [jumpRequest, tab.docId, tab.viewMode, continuousLayout.slots, onSyncPage, onSyncScroll]);
 
-  // Global capture-phase wheel listener handles both Windows Precision Touchpad pinch
-  // (ctrlKey + fractional pixel deltaY) and Ctrl/Cmd + mouse wheel while blocking
-  // WebView2's native browser-level page zoom.
+  // Non-passive wheel listener on the viewport handles Windows Precision Touchpad
+  // pinch (ctrlKey + fractional pixel deltaY) and Ctrl/Cmd + mouse wheel. A capture
+  // listener also keeps WebView2 from triggering native browser zoom anywhere else.
   useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node) return;
+
     const onWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
@@ -290,28 +434,30 @@ export const DocumentViewport = memo(function DocumentViewport({
       const factor = wheelDeltaToZoomFactor(event.deltaY, event.deltaMode);
       if (Math.abs(factor - 1.0) < 1e-5) return;
 
-      const node = scrollerRef.current;
-      let anchor: { x: number; y: number } | undefined;
-      if (node) {
-        const rect = node.getBoundingClientRect();
-        if (
-          event.clientX >= rect.left &&
-          event.clientX <= rect.right &&
-          event.clientY >= rect.top &&
-          event.clientY <= rect.bottom
-        ) {
-          anchor = {
-            x: event.clientX - rect.left,
-            y: event.clientY - rect.top,
-          };
-        }
-      }
-      const next = clampZoom(prevZoomRef.current * factor);
-      applyAnchoredZoomRef.current(next, "custom", anchor);
+      const rect = node.getBoundingClientRect();
+      const inside =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+      scheduleZoomRef.current(
+        factor,
+        inside
+          ? { x: event.clientX - rect.left, y: event.clientY - rect.top }
+          : undefined,
+      );
     };
 
-    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
-    return () => window.removeEventListener("wheel", onWheel, { capture: true });
+    const preventBrowserZoom = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) event.preventDefault();
+    };
+
+    node.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("wheel", preventBrowserZoom, { passive: false, capture: true });
+    return () => {
+      node.removeEventListener("wheel", onWheel);
+      window.removeEventListener("wheel", preventBrowserZoom, { capture: true });
+    };
   }, []);
 
   // Two-finger TouchEvent pinch fallback for touchscreens and drivers that emit touch events.
@@ -339,8 +485,7 @@ export const DocumentViewport = memo(function DocumentViewport({
       const rect = node.getBoundingClientRect();
       const midX = (event.touches[0].clientX + event.touches[1].clientX) * 0.5 - rect.left;
       const midY = (event.touches[0].clientY + event.touches[1].clientY) * 0.5 - rect.top;
-      const next = clampZoom(prevZoomRef.current * factor);
-      applyAnchoredZoomRef.current(next, "custom", {
+      scheduleZoomRef.current(factor, {
         x: Math.max(0, midX),
         y: Math.max(0, midY),
       });
@@ -393,12 +538,12 @@ export const DocumentViewport = memo(function DocumentViewport({
     };
   }, []);
 
-  if (tab.viewMode === "single") {
+  if (tab.viewMode === "single" && !printMode) {
     const pageIndex = Math.min(tab.currentPage, Math.max(0, tab.pages.length - 1));
     const page = tab.pages[pageIndex];
-    const width = Math.round(page.widthPt * tab.zoom);
-    const height = Math.round(page.heightPt * tab.zoom);
-    const debouncedCssWidth = Math.round(page.widthPt * debouncedZoom);
+    const width = Math.round(page.widthPt * displayZoom);
+    const height = Math.round(page.heightPt * displayZoom);
+    const renderCssWidth = Math.round(page.widthPt * renderZoom);
     const contentWidth = Math.max(viewportSize.width, width + 2 * VIEW_MARGIN);
     const contentHeight = Math.max(viewportSize.height, height + 2 * VIEW_MARGIN);
     const x = Math.round(Math.max(0, (contentWidth - width) / 2));
@@ -407,13 +552,13 @@ export const DocumentViewport = memo(function DocumentViewport({
         ? (viewportSize.height - height) / 2
         : VIEW_MARGIN,
     );
-    const targetWidthPx = exactTargetWidthPx(debouncedCssWidth, dpr);
+    const targetWidthPx = exactTargetWidthPx(renderCssWidth, dpr);
 
     return (
       <div
         ref={scrollerRef}
         onScroll={handleScroll}
-        className="quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
+        className="print-viewport quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
       >
         <div
           style={{ width: contentWidth, height: contentHeight + 72 }}
@@ -424,9 +569,18 @@ export const DocumentViewport = memo(function DocumentViewport({
             pageIndex={pageIndex}
             page={page}
             pageVersion={tab.pageVersions[pageIndex] ?? 0}
-            zoom={tab.zoom}
+            zoom={displayZoom}
             editMode={tab.editMode}
+            editTool={editTool}
+            editColorId={editColorId}
+            customColorHex={customColorHex}
+            editFontFamily={editFontFamily}
+            editFontSize={editFontSize}
+            editBold={editBold}
+            editItalic={editItalic}
+            printMode={printMode}
             pageText={pageTextByKey[`${tab.docId}:${pageIndex}`]}
+            annotations={pageAnnotationsByKey[`${tab.docId}:${pageIndex}`] ?? []}
             activeSpanKey={activeSpanKey}
             searchMatches={searchMatches}
             activeSearchMatchIndex={activeSearchMatchIndex}
@@ -439,9 +593,21 @@ export const DocumentViewport = memo(function DocumentViewport({
             eager
             rootRef={scrollerRef}
             onRequestTextMap={onRequestTextMap}
+            onRequestPageAnnotations={onRequestPageAnnotations}
             onSelectSpan={onSelectSpan}
             onCommitSpan={onCommitSpan}
+            onAddTextBox={onAddTextBox}
+            onCommitOcrSpan={onCommitOcrSpan}
+            onSamplePageBgColor={onSamplePageBgColor}
+            onPickCustomColor={onPickCustomColor}
+            onChangeEditColor={onChangeEditColor}
+            onChangeEditFontFamily={onChangeEditFontFamily}
+            onChangeEditFontSize={onChangeEditFontSize}
+            onToggleEditBold={onToggleEditBold}
+            onToggleEditItalic={onToggleEditItalic}
+            onQuickAnnotate={onQuickAnnotate}
             onContextMenuRequest={onContextMenuRequest}
+            onRemoveAnnotation={onRemoveAnnotation}
           />
         </div>
       </div>
@@ -452,7 +618,7 @@ export const DocumentViewport = memo(function DocumentViewport({
     <div
       ref={scrollerRef}
       onScroll={handleScroll}
-      className="quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
+      className="print-viewport quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
     >
       <div
         style={{
@@ -463,8 +629,8 @@ export const DocumentViewport = memo(function DocumentViewport({
       >
         {continuousLayout.slots.map((slot) => {
           const page = tab.pages[slot.pageIndex];
-          const debouncedCssWidth = Math.round(page.widthPt * debouncedZoom);
-          const targetWidthPx = exactTargetWidthPx(debouncedCssWidth, dpr);
+          const renderCssWidth = Math.round(page.widthPt * renderZoom);
+          const targetWidthPx = exactTargetWidthPx(renderCssWidth, dpr);
           return (
             <PageCanvas
               key={`${tab.docId}-${slot.pageIndex}`}
@@ -472,9 +638,18 @@ export const DocumentViewport = memo(function DocumentViewport({
               pageIndex={slot.pageIndex}
               page={page}
               pageVersion={tab.pageVersions[slot.pageIndex] ?? 0}
-              zoom={tab.zoom}
+              zoom={displayZoom}
               editMode={tab.editMode}
+              editTool={editTool}
+              editColorId={editColorId}
+              customColorHex={customColorHex}
+              editFontFamily={editFontFamily}
+              editFontSize={editFontSize}
+              editBold={editBold}
+              editItalic={editItalic}
+              printMode={printMode}
               pageText={pageTextByKey[`${tab.docId}:${slot.pageIndex}`]}
+              annotations={pageAnnotationsByKey[`${tab.docId}:${slot.pageIndex}`] ?? []}
               activeSpanKey={activeSpanKey}
               searchMatches={searchMatches}
               activeSearchMatchIndex={activeSearchMatchIndex}
@@ -484,12 +659,24 @@ export const DocumentViewport = memo(function DocumentViewport({
               height={Math.round(slot.height)}
               scalePercent={renderScalePercent}
               targetWidthPx={targetWidthPx}
-              eager={Math.abs(slot.pageIndex - tab.currentPage) <= 1}
+              eager={printMode || slot.pageIndex === tab.currentPage}
               rootRef={scrollerRef}
               onRequestTextMap={onRequestTextMap}
+              onRequestPageAnnotations={onRequestPageAnnotations}
               onSelectSpan={onSelectSpan}
               onCommitSpan={onCommitSpan}
+              onAddTextBox={onAddTextBox}
+              onCommitOcrSpan={onCommitOcrSpan}
+              onSamplePageBgColor={onSamplePageBgColor}
+              onPickCustomColor={onPickCustomColor}
+              onChangeEditColor={onChangeEditColor}
+              onChangeEditFontFamily={onChangeEditFontFamily}
+              onChangeEditFontSize={onChangeEditFontSize}
+              onToggleEditBold={onToggleEditBold}
+              onToggleEditItalic={onToggleEditItalic}
+              onQuickAnnotate={onQuickAnnotate}
               onContextMenuRequest={onContextMenuRequest}
+              onRemoveAnnotation={onRemoveAnnotation}
             />
           );
         })}
@@ -505,7 +692,16 @@ interface PageCanvasProps {
   pageVersion: number;
   zoom: number;
   editMode: boolean;
+  editTool: EditTool;
+  editColorId: EditColorId;
+  customColorHex: string;
+  editFontFamily: FontFamilyId;
+  editFontSize: number;
+  editBold: boolean;
+  editItalic: boolean;
+  printMode: boolean;
   pageText: PageTextMap | undefined;
+  annotations: PageAnnotation[];
   activeSpanKey: string | null;
   searchMatches: SearchMatch[];
   activeSearchMatchIndex: number;
@@ -517,15 +713,50 @@ interface PageCanvasProps {
   targetWidthPx: number;
   eager: boolean;
   rootRef: React.RefObject<HTMLDivElement | null>;
-  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void;
+  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void | (() => void);
+  onRequestPageAnnotations: (docId: number, pageIndex: number, version: number) => void | (() => void);
   onSelectSpan: (spanKey: string | null) => void;
   onCommitSpan: (
     docId: number,
     pageIndex: number,
     spanId: TextSpanId,
     newText: string,
+    style?: TextStyleOverride | null,
   ) => Promise<boolean>;
+  onAddTextBox: (
+    docId: number,
+    pageIndex: number,
+    x: number,
+    y: number,
+    text: string,
+    fontFamily: string,
+    fontSize: number,
+    colorRgb: [number, number, number],
+    bold: boolean,
+    italic: boolean,
+  ) => Promise<boolean>;
+  onPickCustomColor: (hex: string) => void;
+  onQuickAnnotate: (pageIndex: number, kind: AnnotationKind, rects: PdfRect[]) => void;
   onContextMenuRequest: (request: SelectionContextMenuRequest) => void;
+  onRemoveAnnotation: (docId: number, pageIndex: number, annotation: PageAnnotation) => void;
+  onCommitOcrSpan: (
+    docId: number,
+    pageIndex: number,
+    span: TextSpan,
+    newText: string,
+    style: TextStyleOverride | null,
+    bgRgb: [number, number, number],
+  ) => Promise<boolean>;
+  onSamplePageBgColor: (
+    docId: number,
+    pageIndex: number,
+    rect: PdfRect,
+  ) => Promise<[number, number, number]>;
+  onChangeEditColor: (colorId: EditColorId) => void;
+  onChangeEditFontFamily: (family: FontFamilyId) => void;
+  onChangeEditFontSize: (size: number) => void;
+  onToggleEditBold: () => void;
+  onToggleEditItalic: () => void;
 }
 
 /**
@@ -543,7 +774,16 @@ const PageCanvas = memo(function PageCanvas({
   pageVersion,
   zoom,
   editMode,
+  editTool,
+  editColorId,
+  customColorHex,
+  editFontFamily,
+  editFontSize,
+  editBold,
+  editItalic,
+  printMode,
   pageText,
+  annotations,
   activeSpanKey,
   searchMatches,
   activeSearchMatchIndex,
@@ -556,14 +796,29 @@ const PageCanvas = memo(function PageCanvas({
   eager,
   rootRef,
   onRequestTextMap,
+  onRequestPageAnnotations,
   onSelectSpan,
   onCommitSpan,
+  onAddTextBox,
+  onCommitOcrSpan,
+  onSamplePageBgColor,
+  onPickCustomColor,
+  onChangeEditColor,
+  onChangeEditFontFamily,
+  onChangeEditFontSize,
+  onToggleEditBold,
+  onToggleEditItalic,
+  onQuickAnnotate,
   onContextMenuRequest,
+  onRemoveAnnotation,
 }: PageCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(eager);
+  const [onScreen, setOnScreen] = useState(eager);
+  const [layersReady, setLayersReady] = useState(false);
   const [displayedUrl, setDisplayedUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const loadGenerationRef = useRef(0);
 
   useEffect(() => {
     const node = hostRef.current;
@@ -578,6 +833,27 @@ const PageCanvas = memo(function PageCanvas({
     return () => observer.disconnect();
   }, [rootRef]);
 
+  useEffect(() => {
+    const node = hostRef.current;
+    if (!node) return;
+    // Layers only query text/annotations for pages actually on screen, not prefetch margin.
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setOnScreen(entries.some((entry) => entry.isIntersecting));
+      },
+      { root: rootRef.current, rootMargin: "0px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [rootRef]);
+
+  useEffect(() => {
+    setLayersReady(false);
+    if (printMode || !(onScreen || eager)) return;
+    const timer = window.setTimeout(() => setLayersReady(true), PAGE_QUERY_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [docId, pageIndex, onScreen, eager, printMode]);
+
   const targetUrl =
     inView || eager
       ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx, pageVersion)
@@ -585,21 +861,35 @@ const PageCanvas = memo(function PageCanvas({
 
   useEffect(() => {
     if (!targetUrl || targetUrl === displayedUrl) return;
-    let cancelled = false;
+    const generation = loadGenerationRef.current + 1;
+    loadGenerationRef.current = generation;
+    setFailed(false);
+    // Fail cleanly instead of hanging on "Rendering page…" if the bitmap request never settles.
+    const timeoutId = window.setTimeout(() => {
+      if (loadGenerationRef.current !== generation) return;
+      loadGenerationRef.current += 1;
+      setFailed(true);
+    }, PAGE_LOAD_TIMEOUT_MS);
     const loader = new Image();
     loader.decoding = "async";
     loader.onload = () => {
-      if (!cancelled) {
-        setDisplayedUrl(targetUrl);
-        setFailed(false);
-      }
+      window.clearTimeout(timeoutId);
+      // Ignore stale responses so an older zoom level can never replace a newer bitmap.
+      if (loadGenerationRef.current !== generation) return;
+      setDisplayedUrl(targetUrl);
+      setFailed(false);
     };
     loader.onerror = () => {
-      if (!cancelled) setFailed(true);
+      window.clearTimeout(timeoutId);
+      if (loadGenerationRef.current !== generation) return;
+      setFailed(true);
     };
     loader.src = targetUrl;
     return () => {
-      cancelled = true;
+      window.clearTimeout(timeoutId);
+      if (loadGenerationRef.current === generation) {
+        loadGenerationRef.current += 1;
+      }
     };
   }, [targetUrl, displayedUrl]);
 
@@ -612,7 +902,7 @@ const PageCanvas = memo(function PageCanvas({
         width,
         height,
       }}
-      className="absolute flex items-center justify-center border border-border-page bg-page shadow-paper"
+      className="print-page absolute flex items-center justify-center bg-page shadow-paper ring-1 ring-border-page"
     >
       {displayedUrl ? (
         <img
@@ -626,7 +916,7 @@ const PageCanvas = memo(function PageCanvas({
           {failed ? `Page ${pageIndex + 1} could not be rendered` : `Rendering page ${pageIndex + 1}…`}
         </span>
       )}
-      {searchMatches.length > 0 && (
+      {!printMode && searchMatches.length > 0 && (
         <div className="pointer-events-none absolute inset-0" aria-hidden="true">
           {searchMatches.map((match) => {
             if (match.page_index !== pageIndex) return null;
@@ -655,33 +945,70 @@ const PageCanvas = memo(function PageCanvas({
           })}
         </div>
       )}
-      {editMode && (inView || eager) && (
+      {editMode && (editTool === "text" || editTool === "addText") && !printMode && layersReady && (
         <TextEditOverlay
           docId={docId}
           pageIndex={pageIndex}
           page={page}
           pageVersion={pageVersion}
           zoom={zoom}
+          editTool={editTool}
+          editColorId={editColorId}
+          customColorHex={customColorHex}
+          editFontFamily={editFontFamily}
+          editFontSize={editFontSize}
+          editBold={editBold}
+          editItalic={editItalic}
           pageText={pageText}
+          annotations={annotations}
           activeSpanKey={activeSpanKey}
+          onPickCustomColor={onPickCustomColor}
           onRequestTextMap={onRequestTextMap}
+          onRequestPageAnnotations={onRequestPageAnnotations}
           onSelectSpan={onSelectSpan}
           onCommitSpan={onCommitSpan}
-        />
-      )}
-      {!editMode && (inView || eager) && (
-        <TextSelectionLayer
-          docId={docId}
-          pageIndex={pageIndex}
-          page={page}
-          pageVersion={pageVersion}
-          pageWidthPx={width}
-          pageHeightPx={height}
-          pageText={pageText}
-          onRequestTextMap={onRequestTextMap}
+          onAddTextBox={onAddTextBox}
+          onCommitOcrSpan={onCommitOcrSpan}
+          onSamplePageBgColor={onSamplePageBgColor}
+          onChangeEditColor={onChangeEditColor}
+          onChangeEditFontFamily={onChangeEditFontFamily}
+          onChangeEditFontSize={onChangeEditFontSize}
+          onToggleEditBold={onToggleEditBold}
+          onToggleEditItalic={onToggleEditItalic}
           onContextMenuRequest={onContextMenuRequest}
+          onRemoveAnnotation={onRemoveAnnotation}
         />
       )}
+      {!printMode &&
+        (!editMode ||
+          editTool === "highlight" ||
+          editTool === "underline" ||
+          editTool === "strikeOut") &&
+        layersReady && (
+          <TextSelectionLayer
+            docId={docId}
+            pageIndex={pageIndex}
+            page={page}
+            pageVersion={pageVersion}
+            pageWidthPx={width}
+            pageHeightPx={height}
+            pageText={pageText}
+            annotations={annotations}
+            annotationTool={
+              editMode && editTool === "highlight"
+                ? "Highlight"
+                : editMode && editTool === "underline"
+                  ? "Underline"
+                  : editMode && editTool === "strikeOut"
+                    ? "StrikeOut"
+                    : null
+            }
+            onRequestTextMap={onRequestTextMap}
+            onRequestPageAnnotations={onRequestPageAnnotations}
+            onContextMenuRequest={onContextMenuRequest}
+            onQuickAnnotate={onQuickAnnotate}
+          />
+        )}
     </div>
   );
 });

@@ -1,4 +1,5 @@
 import {
+  ChevronRight,
   Contrast,
   FileText,
   FolderOpen,
@@ -13,10 +14,24 @@ import {
 import { memo, useEffect, useRef, useState } from "react";
 import appLogo from "../assets/logo.png";
 import { useWindowControls } from "../hooks/useWindowControls";
+import type { AppSettings, DefaultZoomPref } from "../state/settings";
 import type { DocumentTab, ThemeMode } from "../state/types";
 import { InlineSearchControl } from "./InlineSearchControl";
 
-type MenuKey = "file" | "edit" | "tools" | "help";
+type MenuKey = "file" | "edit" | "tools" | "settings" | "help";
+type DropdownMenuKey = Exclude<MenuKey, "settings">;
+
+const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
+  { value: "dark", label: "Dark" },
+  { value: "light", label: "Light" },
+  { value: "high-contrast", label: "High Contrast" },
+];
+
+const ZOOM_OPTIONS: { value: DefaultZoomPref; label: string }[] = [
+  { value: "fitWidth", label: "Fit Width" },
+  { value: "fitPage", label: "Fit Page" },
+  { value: "100%", label: "100%" },
+];
 
 interface MenuItemDef {
   label: string;
@@ -43,6 +58,11 @@ interface UnifiedTopBarProps {
   onSelectTab: (docId: number) => void;
   onCloseTab: (docId: number) => void;
   onOpenFile: () => void;
+  recentFiles: string[];
+  onOpenRecentFile: (path: string) => void;
+  onClearRecentFiles: () => void;
+  onExportPng: () => void;
+  onPrint: () => void;
   onSave: () => void;
   onSaveAs: () => void;
   onUndo: () => void;
@@ -50,7 +70,10 @@ interface UnifiedTopBarProps {
   onFind: () => void;
   onToggleEditMode: () => void;
   onToolAction: (action: "split" | "merge" | "rotate" | "deletePage") => void;
-  onOpenSettings: () => void;
+  onRecognizeText: () => void;
+  settings: AppSettings;
+  onChangeTheme: (theme: ThemeMode) => void;
+  onChangeSettings: (next: AppSettings) => void;
   onOpenShortcuts: () => void;
   onOpenReportBug: () => void;
   onOpenAbout: () => void;
@@ -78,6 +101,11 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
   onSelectTab,
   onCloseTab,
   onOpenFile,
+  recentFiles,
+  onOpenRecentFile,
+  onClearRecentFiles,
+  onExportPng,
+  onPrint,
   onSave,
   onSaveAs,
   onUndo,
@@ -85,7 +113,10 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
   onFind,
   onToggleEditMode,
   onToolAction,
-  onOpenSettings,
+  onRecognizeText,
+  settings,
+  onChangeTheme,
+  onChangeSettings,
   onOpenShortcuts,
   onOpenReportBug,
   onOpenAbout,
@@ -97,12 +128,16 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
 }: UnifiedTopBarProps) {
   const { maximized, minimize, toggleMaximize, close } = useWindowControls();
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
+  const [recentOpen, setRecentOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
   const hasTabs = tabs.length > 0;
   const hasActiveDoc = activeDocId !== null;
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!openMenu) {
+      setRecentOpen(false);
+      return;
+    }
     const onPointerDown = (event: PointerEvent) => {
       if (!menuBarRef.current?.contains(event.target as Node)) {
         setOpenMenu(null);
@@ -123,11 +158,34 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
     };
   }, [openMenu]);
 
-  const menus: Record<MenuKey, MenuItemDef[]> = {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === ",") {
+        event.preventDefault();
+        setOpenMenu((current) => (current === "settings" ? null : "settings"));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const menus: Record<DropdownMenuKey, MenuItemDef[]> = {
     file: [
       { label: "Open PDF…", shortcut: "Ctrl+O", onSelect: onOpenFile },
       { label: "Save", shortcut: "Ctrl+S", disabled: !hasActiveDoc, onSelect: onSave },
       { label: "Save As…", shortcut: "Ctrl+Shift+S", disabled: !hasActiveDoc, onSelect: onSaveAs },
+      {
+        label: "Export Page as PNG…",
+        disabled: !hasActiveDoc,
+        dividerBefore: true,
+        onSelect: onExportPng,
+      },
+      {
+        label: "Print…",
+        shortcut: "Ctrl+P",
+        disabled: !hasActiveDoc,
+        onSelect: onPrint,
+      },
       {
         label: "Close Tab",
         shortcut: "Ctrl+W",
@@ -162,6 +220,12 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
         onSelect: () => onToolAction("split"),
       },
       { label: "Merge PDFs…", onSelect: () => onToolAction("merge") },
+      {
+        label: "Recognize Text (OCR)…",
+        disabled: !hasActiveDoc,
+        dividerBefore: true,
+        onSelect: onRecognizeText,
+      },
       {
         label: "Rotate Current Page 90° CW",
         disabled: !hasActiveDoc,
@@ -212,13 +276,136 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
           {label}
         </button>
 
-        {isOpen && (
+        {isOpen && key === "settings" && (
+          <div
+            role="dialog"
+            aria-label="Settings"
+            className="glass-surface-strong animate-menu-rise absolute left-0 top-full z-50 mt-1 w-[270px] rounded-xl border border-border-glass p-3 shadow-menu"
+          >
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[12px] text-primary">Appearance</span>
+                <div
+                  role="radiogroup"
+                  aria-label="Appearance"
+                  className="inline-flex items-center self-start rounded-md border border-border-subtle bg-canvas p-0.5"
+                >
+                  {THEME_OPTIONS.map((opt) => {
+                    const active = theme === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onChangeTheme(opt.value)}
+                        className={[
+                          "h-[22px] rounded-[5px] px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors duration-150",
+                          active ? "bg-raised text-primary" : "text-muted hover:text-secondary",
+                        ].join(" ")}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <label htmlFor="settings-default-zoom" className="text-[12px] text-primary">
+                  Default Zoom
+                </label>
+                <select
+                  id="settings-default-zoom"
+                  value={settings.defaultZoom}
+                  onChange={(event) =>
+                    onChangeSettings({
+                      ...settings,
+                      defaultZoom: event.target.value as DefaultZoomPref,
+                    })
+                  }
+                  className="h-[26px] rounded-md border border-border-control bg-raised px-2 text-[12px] text-primary outline-none focus:border-border-control"
+                >
+                  {ZOOM_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span id="settings-sidebar-label" className="text-[12px] text-primary">
+                  Sidebar on Open
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.showThumbnailsOnOpen}
+                  aria-labelledby="settings-sidebar-label"
+                  onClick={() =>
+                    onChangeSettings({
+                      ...settings,
+                      showThumbnailsOnOpen: !settings.showThumbnailsOnOpen,
+                    })
+                  }
+                  className={[
+                    "relative flex h-[18px] w-8 shrink-0 items-center rounded-full border transition-colors duration-150",
+                    settings.showThumbnailsOnOpen
+                      ? "border-accent bg-accent"
+                      : "border-border-control bg-hover",
+                  ].join(" ")}
+                >
+                  <span
+                    className={[
+                      "h-3.5 w-3.5 rounded-full bg-page transition-transform duration-150",
+                      settings.showThumbnailsOnOpen ? "translate-x-[15px]" : "translate-x-px",
+                    ].join(" ")}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span id="settings-restore-label" className="text-[12px] text-primary">
+                  Restore Previous Tabs on Launch
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.restoreSession}
+                  aria-labelledby="settings-restore-label"
+                  onClick={() =>
+                    onChangeSettings({
+                      ...settings,
+                      restoreSession: !settings.restoreSession,
+                    })
+                  }
+                  className={[
+                    "relative flex h-[18px] w-8 shrink-0 items-center rounded-full border transition-colors duration-150",
+                    settings.restoreSession
+                      ? "border-accent bg-accent"
+                      : "border-border-control bg-hover",
+                  ].join(" ")}
+                >
+                  <span
+                    className={[
+                      "h-3.5 w-3.5 rounded-full bg-page transition-transform duration-150",
+                      settings.restoreSession ? "translate-x-[15px]" : "translate-x-px",
+                    ].join(" ")}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isOpen && key !== "settings" && (
           <div
             role="menu"
             aria-label={`${label} menu`}
             className="glass-surface-strong animate-menu-rise absolute left-0 top-full z-50 mt-1 min-w-[216px] rounded-xl border border-border-glass p-1 shadow-menu"
           >
-            {menus[key].map((item) => (
+            {menus[key].map((item, itemIdx) => (
               <div key={item.label}>
                 {item.dividerBefore && <div className="my-1 h-px bg-border-subtle" />}
                 <button
@@ -227,6 +414,7 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
                   disabled={item.disabled}
                   onClick={() => {
                     setOpenMenu(null);
+                    setRecentOpen(false);
                     item.onSelect();
                   }}
                   className="flex h-7 w-full items-center justify-between gap-4 rounded-lg px-2.5 text-left text-[12px] text-primary transition-colors duration-150 hover:bg-hover active:bg-pressed disabled:text-muted disabled:opacity-45 disabled:hover:bg-transparent"
@@ -238,6 +426,80 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
                     </span>
                   )}
                 </button>
+                {key === "file" && itemIdx === 0 && (
+                  <div
+                    className="relative"
+                    onPointerEnter={() => setRecentOpen(true)}
+                    onPointerLeave={() => setRecentOpen(false)}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-haspopup="menu"
+                      aria-expanded={recentOpen}
+                      onClick={() => setRecentOpen(true)}
+                      className="flex h-7 w-full items-center justify-between gap-4 rounded-lg px-2.5 text-left text-[12px] text-primary transition-colors duration-150 hover:bg-hover active:bg-pressed"
+                    >
+                      <span className="whitespace-nowrap">Recent Files</span>
+                      <ChevronRight size={12} strokeWidth={1.6} className="text-muted" aria-hidden="true" />
+                    </button>
+                    {recentOpen && (
+                      <div
+                        role="menu"
+                        aria-label="Recent Files submenu"
+                        className="glass-surface-strong animate-menu-rise absolute left-full top-0 z-50 ml-1 w-[240px] rounded-xl border border-border-glass p-1 shadow-menu"
+                      >
+                        {recentFiles.length === 0 ? (
+                          <div className="px-2.5 py-2 text-[11.5px] text-muted">
+                            No recent files
+                          </div>
+                        ) : (
+                          <>
+                            {recentFiles.map((filePath) => {
+                              const parts = filePath.split(/[\\/]/);
+                              const name = parts[parts.length - 1] || filePath;
+                              const parent = parts.slice(0, -1).join("\\");
+                              return (
+                                <button
+                                  key={filePath}
+                                  type="button"
+                                  role="menuitem"
+                                  title={filePath}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setRecentOpen(false);
+                                    onOpenRecentFile(filePath);
+                                  }}
+                                  className="flex w-full flex-col rounded-lg px-2.5 py-1 text-left transition-colors duration-150 hover:bg-hover active:bg-pressed"
+                                >
+                                  <span className="truncate text-[12px] text-primary">{name}</span>
+                                  {parent && (
+                                    <span className="truncate font-mono text-[10px] text-muted">
+                                      {parent}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                            <div className="my-1 h-px bg-border-subtle" />
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                setRecentOpen(false);
+                                onClearRecentFiles();
+                              }}
+                              className="flex h-7 w-full items-center rounded-lg px-2.5 text-left text-[12px] text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+                            >
+                              Clear Recent
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -261,16 +523,7 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
           {renderDropdownTrigger("file", "File")}
           {renderDropdownTrigger("edit", "Edit")}
           {renderDropdownTrigger("tools", "Tools")}
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onOpenSettings();
-            }}
-            className="flex h-6 shrink-0 items-center rounded-md px-2 text-[12px] whitespace-nowrap text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary active:bg-pressed"
-          >
-            Settings
-          </button>
+          {renderDropdownTrigger("settings", "Settings")}
           {renderDropdownTrigger("help", "Help")}
         </nav>
 
@@ -334,7 +587,7 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
                 alt=""
                 aria-hidden="true"
                 draggable={false}
-                className="h-5 w-5 shrink-0 rounded-[5px] object-cover"
+                className="h-5 w-5 shrink-0 object-contain"
               />
               <span>Void PDF</span>
             </div>

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdfium_render::prelude::{
-    PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageTextObject, PdfPageTextRenderMode,
+    PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageText, PdfPageTextRenderMode,
 };
 
 use crate::error::AppError;
@@ -44,9 +44,11 @@ struct StreamTextOp {
     op_index: usize,
     font_resource: Option<String>,
     font_meta: Option<LopdfFontMeta>,
+    normalized_font: String,
     raw_text_hint: Option<String>,
     pos_x: f32,
     pos_y: f32,
+    is_ocr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,13 +84,11 @@ pub fn extract_page_text(
         .and_then(|doc| inspect_page_stream_ops(doc, page_index))
         .unwrap_or_default();
 
+    // Read text from the shared text page: `PdfPageText::for_object` / `PdfPageTextObject::text`
+    // scan the page's entire char list per call, which is quadratic on glyph-per-object PDFs.
+    let text_page = page.text().ok();
     let mut pdfium_entries = Vec::new();
-    let mut next_object_index = 0usize;
-    collect_pdfium_text_objects(
-        page.objects().iter(),
-        &mut next_object_index,
-        &mut pdfium_entries,
-    );
+    collect_pdfium_text_entries(page, text_page.as_ref(), &mut pdfium_entries);
 
     let mut spans = Vec::with_capacity(pdfium_entries.len());
     let mut stream_cursor = 0usize;
@@ -103,6 +103,7 @@ pub fn extract_page_text(
         );
         let stream_op_index = matched_op.map(|op| op.op_index);
         let stream_obj_id = matched_op.and_then(|op| op.stream_obj_id);
+        let is_ocr = matched_op.is_some_and(|op| op.is_ocr);
 
         let base_font = matched_op
             .and_then(|op| op.font_meta.as_ref())
@@ -136,7 +137,7 @@ pub fn extract_page_text(
 
         let editability = classify_editability(entry.render_mode, stream_op_index, &font);
 
-        spans.push(TextSpan {
+        let span = TextSpan {
             id: TextSpanId {
                 page_index,
                 object_index: entry.object_index,
@@ -148,59 +149,203 @@ pub fn extract_page_text(
             bbox: entry.bbox,
             font,
             editability,
-        });
+            is_ocr,
+            extra_stream_ops: Vec::new(),
+        };
+        push_merged_span(&mut spans, span);
     }
 
     Ok(PageTextMap::new(page_index, spans))
 }
 
+/// Merges `next` into the preceding span when both are adjacent same-style glyph/word
+/// runs on the same visual row in the same content stream; otherwise pushes it.
+fn push_merged_span(spans: &mut Vec<TextSpan>, next: TextSpan) {
+    let Some(prev) = spans.last_mut() else {
+        spans.push(next);
+        return;
+    };
+    let Some(insert_space) = mergeable_row_gap(prev, &next) else {
+        spans.push(next);
+        return;
+    };
+    let extra_op = next.id.stream_op_index;
+    if let Some(extra_op) = extra_op
+        && Some(extra_op) != prev.id.stream_op_index
+        && !prev.extra_stream_ops.contains(&extra_op)
+    {
+        prev.extra_stream_ops.push(extra_op);
+    }
+    if insert_space {
+        prev.text.push(' ');
+    }
+    prev.text.push_str(&next.text);
+    prev.bbox = PdfRect::new(
+        prev.bbox.left.min(next.bbox.left),
+        prev.bbox.bottom.min(next.bbox.bottom),
+        prev.bbox.right.max(next.bbox.right),
+        prev.bbox.top.max(next.bbox.top),
+    );
+}
+
+/// Returns `Some(insert_space)` when `next` sits immediately to the right of `prev` on
+/// the same row with matching stream/font/editing style.
+fn mergeable_row_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
+    if prev.id.stream_obj_id != next.id.stream_obj_id
+        || prev.is_ocr != next.is_ocr
+        || prev.editability != next.editability
+        || prev.font.base_font != next.font.base_font
+        || prev.font.resource_name != next.font.resource_name
+        || prev.font.encoding != next.font.encoding
+        || prev.font.is_non_winansi != next.font.is_non_winansi
+        || prev.font.is_subset != next.font.is_subset
+    {
+        return None;
+    }
+    let size = prev.font.size_pt.max(next.font.size_pt).max(1.0);
+    if (prev.font.size_pt - next.font.size_pt).abs() > 0.05 * size {
+        return None;
+    }
+    let max_h = prev.bbox.height().max(next.bbox.height()).max(size);
+    let cy_prev = (prev.bbox.bottom + prev.bbox.top) * 0.5;
+    let cy_next = (next.bbox.bottom + next.bbox.top) * 0.5;
+    let vertical_overlap =
+        prev.bbox.top.min(next.bbox.top) - prev.bbox.bottom.max(next.bbox.bottom);
+    let min_h = prev.bbox.height().min(next.bbox.height());
+    let same_row = (cy_prev - cy_next).abs() <= 0.6 * max_h
+        || (vertical_overlap > 0.0 && vertical_overlap >= 0.5 * min_h);
+    if !same_row {
+        return None;
+    }
+    let gap = next.bbox.left - prev.bbox.right;
+    if gap < -0.35 * size || gap > (0.65 * size).max(2.0) {
+        return None;
+    }
+    let boundary_has_space = prev
+        .text
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_whitespace())
+        || next.text.chars().next().is_some_and(|c| c.is_whitespace());
+    Some(gap > 0.28 * size && !boundary_has_space)
+}
+
+/// Groups the page's characters into one entry per PDFium text object.
+fn collect_pdfium_text_entries(
+    page: &PdfPage<'_>,
+    text_page: Option<&PdfPageText<'_>>,
+    out: &mut Vec<PdfiumTextEntry>,
+) {
+    let Some(text_page) = text_page else {
+        let mut font_cache = HashMap::new();
+        let mut next_index = 0usize;
+        collect_pdfium_text_objects(page.objects().iter(), &mut next_index, &mut font_cache, out);
+        return;
+    };
+
+    let mut font_cache: HashMap<String, (Option<bool>, bool)> = HashMap::new();
+    let mut current: Option<PdfiumTextEntry> = None;
+
+    for ch in text_page.chars().iter() {
+        let Some(c) = ch.unicode_char() else {
+            continue;
+        };
+        let Ok(text_obj) = ch.text_object() else {
+            // PDFium synthesizes space characters between text objects without assigning
+            // them to one; keep them so merged word runs render with real spaces.
+            // Line breaks are synthetic too and must not leak into the span text.
+            if c == ' '
+                && let Some(entry) = current.as_mut()
+            {
+                entry.text.push(c);
+            }
+            continue;
+        };
+        let Ok(quad) = text_obj.bounds() else {
+            continue;
+        };
+        let bbox = PdfRect::new(
+            quad.left().value,
+            quad.bottom().value,
+            quad.right().value,
+            quad.top().value,
+        )
+        .normalized();
+        if !bbox.is_finite() {
+            continue;
+        }
+        if let Some(entry) = current.as_mut()
+            && entry.bbox == bbox
+        {
+            entry.text.push(c);
+            continue;
+        }
+        if let Some(entry) = current.take() {
+            out.push(entry);
+        }
+        let object_index = out.len();
+        let font = text_obj.font();
+        let base_font = font.name();
+        let (is_embedded, is_symbolic) = *font_cache
+            .entry(base_font.clone())
+            .or_insert_with(|| (font.is_embedded().ok(), font.is_symbolic()));
+        current = Some(PdfiumTextEntry {
+            object_index,
+            text: c.to_string(),
+            bbox,
+            base_font,
+            size_pt: text_obj.scaled_font_size().value,
+            is_embedded,
+            is_symbolic,
+            render_mode: text_obj.render_mode(),
+        });
+    }
+    if let Some(entry) = current {
+        out.push(entry);
+    }
+}
+
 fn collect_pdfium_text_objects<'a>(
     iter: impl Iterator<Item = pdfium_render::prelude::PdfPageObject<'a>>,
     next_index: &mut usize,
+    font_cache: &mut HashMap<String, (Option<bool>, bool)>,
     out: &mut Vec<PdfiumTextEntry>,
 ) {
     for object in iter {
         if let Some(text_obj) = object.as_text_object() {
-            if let Some(entry) = read_pdfium_text_entry(text_obj, *next_index) {
-                out.push(entry);
+            let text = text_obj.text();
+            let quad = text_obj.bounds().ok();
+            if let (Some(quad), false) = (quad, text.is_empty()) {
+                let bbox = PdfRect::new(
+                    quad.left().value,
+                    quad.bottom().value,
+                    quad.right().value,
+                    quad.top().value,
+                )
+                .normalized();
+                if bbox.is_finite() {
+                    let font = text_obj.font();
+                    let base_font = font.name();
+                    let (is_embedded, is_symbolic) = *font_cache
+                        .entry(base_font.clone())
+                        .or_insert_with(|| (font.is_embedded().ok(), font.is_symbolic()));
+                    out.push(PdfiumTextEntry {
+                        object_index: *next_index,
+                        text,
+                        bbox,
+                        base_font,
+                        size_pt: text_obj.scaled_font_size().value,
+                        is_embedded,
+                        is_symbolic,
+                        render_mode: text_obj.render_mode(),
+                    });
+                }
             }
             *next_index += 1;
         } else if let Some(form_obj) = object.as_x_object_form_object() {
-            collect_pdfium_text_objects(form_obj.iter(), next_index, out);
+            collect_pdfium_text_objects(form_obj.iter(), next_index, font_cache, out);
         }
     }
-}
-
-fn read_pdfium_text_entry(
-    text_obj: &PdfPageTextObject<'_>,
-    object_index: usize,
-) -> Option<PdfiumTextEntry> {
-    let text = text_obj.text();
-    if text.is_empty() {
-        return None;
-    }
-    let quad = text_obj.bounds().ok()?;
-    let bbox = PdfRect::new(
-        quad.left().value,
-        quad.bottom().value,
-        quad.right().value,
-        quad.top().value,
-    )
-    .normalized();
-    if !bbox.is_finite() {
-        return None;
-    }
-    let font = text_obj.font();
-    Some(PdfiumTextEntry {
-        object_index,
-        text,
-        bbox,
-        base_font: font.name(),
-        size_pt: text_obj.scaled_font_size().value,
-        is_embedded: font.is_embedded().ok(),
-        is_symbolic: font.is_symbolic(),
-        render_mode: text_obj.render_mode(),
-    })
 }
 
 fn classify_editability(
@@ -266,6 +411,16 @@ fn match_stream_op<'a>(
     let needle = normalize_hint(text);
     let target_font = normalize_font_name(pdfium_base_font);
 
+    // 0. Sequential fast path: glyph-per-object PDFs emit text ops in the same order
+    // PDFium exposes objects, so the next exact match is almost always at the cursor.
+    if !needle.is_empty()
+        && let Some(op) = ops.get(*cursor)
+        && op.raw_text_hint.as_deref() == Some(needle.as_str())
+    {
+        *cursor += 1;
+        return Some(op);
+    }
+
     // 1. Exact or substring text match (allowing re-match of previous op when PDFium splits a TJ run).
     if !needle.is_empty() {
         let mut best: Option<(usize, &StreamTextOp, bool, f32)> = None;
@@ -301,16 +456,11 @@ fn match_stream_op<'a>(
     if !target_font.is_empty() {
         let mut best: Option<(usize, &StreamTextOp, f32)> = None;
         for (idx, op) in ops.iter().enumerate().take(window_end).skip(search_start) {
-            let op_font = op
-                .font_meta
-                .as_ref()
-                .and_then(|meta| meta.base_font.as_deref())
-                .map(normalize_font_name)
-                .unwrap_or_default();
+            let op_font = op.normalized_font.as_str();
             if op_font.is_empty()
                 || !(op_font == target_font
                     || op_font.contains(&target_font)
-                    || target_font.contains(&op_font))
+                    || target_font.contains(op_font))
             {
                 continue;
             }
@@ -329,7 +479,7 @@ fn match_stream_op<'a>(
 
     // 3. Font-agnostic positional proximity fallback (handles synthesized/aliased font names).
     let mut best_pos: Option<(usize, &StreamTextOp, f32)> = None;
-    for (idx, op) in ops.iter().enumerate() {
+    for (idx, op) in ops.iter().enumerate().take(window_end).skip(search_start) {
         let dist = pos_distance(op, bbox);
         if dist <= POS_MATCH_ANY_FONT_PT && best_pos.is_none_or(|(_, _, pd)| dist < pd) {
             best_pos = Some((idx, op, dist));
@@ -366,22 +516,35 @@ fn inspect_page_stream_ops(doc: &Document, page_index: usize) -> Option<Vec<Stre
         resources,
         None,
         IDENTITY_MATRIX,
+        false,
         &mut visited,
         &mut ops,
     );
     Some(ops)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_content_stream(
     doc: &Document,
     content: &Content,
     resources: Option<&Dictionary>,
     stream_obj_id: Option<(u32, u16)>,
     initial_ctm: [f32; 6],
+    initial_is_ocr: bool,
     visited: &mut HashSet<ObjectId>,
     out: &mut Vec<StreamTextOp>,
 ) {
     let font_dicts = collect_font_dicts(doc, resources);
+    // Cache per-resource font inspection and encoding decoding: glyph-per-object PDFs
+    // reference the same few fonts across thousands of text operators.
+    let font_metas: HashMap<Vec<u8>, LopdfFontMeta> = font_dicts
+        .iter()
+        .map(|(name, dict)| (name.clone(), inspect_font_dict(doc, dict)))
+        .collect();
+    let font_encodings: HashMap<Vec<u8>, Option<lopdf::Encoding<'_>>> = font_dicts
+        .iter()
+        .map(|(name, dict)| (name.clone(), dict.get_font_encoding(doc).ok()))
+        .collect();
     let xobject_refs = collect_xobject_refs(doc, resources);
 
     let mut state = GraphicsState {
@@ -390,11 +553,22 @@ fn inspect_content_stream(
         leading: 0.0,
     };
     let mut state_stack: Vec<GraphicsState> = Vec::new();
+    let mut marked_ocr_stack: Vec<bool> = vec![initial_is_ocr];
     let mut tm = IDENTITY_MATRIX;
     let mut tlm = IDENTITY_MATRIX;
 
     for (op_index, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
+            "BDC" | "BMC" => {
+                let is_void_ocr = op.operator == "BDC"
+                    && matches!(op.operands.first(), Some(Object::Name(n)) if n == b"VoidOcr");
+                marked_ocr_stack.push(is_void_ocr);
+            }
+            "EMC" => {
+                if marked_ocr_stack.len() > 1 {
+                    marked_ocr_stack.pop();
+                }
+            }
             "q" => state_stack.push(state.clone()),
             "Q" => {
                 if let Some(saved) = state_stack.pop() {
@@ -452,13 +626,21 @@ fn inspect_content_stream(
                     .font_name
                     .as_ref()
                     .map(|name| format!("/{}", String::from_utf8_lossy(name)));
-                let font_dict = state
+                let font_meta = state
                     .font_name
                     .as_ref()
-                    .and_then(|name| font_dicts.get(name).copied());
-                let font_meta = font_dict.map(|dict| inspect_font_dict(doc, dict));
-                let raw_text_hint =
-                    extract_op_text_hint(doc, font_dict, &op.operator, &op.operands);
+                    .and_then(|name| font_metas.get(name).cloned());
+                let normalized_font = font_meta
+                    .as_ref()
+                    .and_then(|meta| meta.base_font.as_deref())
+                    .map(normalize_font_name)
+                    .unwrap_or_default();
+                let font_encoding = state
+                    .font_name
+                    .as_ref()
+                    .and_then(|name| font_encodings.get(name))
+                    .and_then(|encoding| encoding.as_ref());
+                let raw_text_hint = extract_op_text_hint(font_encoding, &op.operator, &op.operands);
                 let (pos_x, pos_y) = apply_matrix(state.ctm, tm[4], tm[5]);
 
                 out.push(StreamTextOp {
@@ -466,9 +648,11 @@ fn inspect_content_stream(
                     op_index,
                     font_resource,
                     font_meta,
+                    normalized_font,
                     raw_text_hint,
                     pos_x,
                     pos_y,
+                    is_ocr: marked_ocr_stack.iter().any(|v| *v),
                 });
             }
             "Do" => {
@@ -513,12 +697,14 @@ fn inspect_content_stream(
                                 _ => None,
                             })
                             .or(resources);
+                        let inherited_ocr = marked_ocr_stack.iter().any(|v| *v);
                         inspect_content_stream(
                             doc,
                             &form_content,
                             form_resources,
                             Some(xobj_id),
                             nested_ctm,
+                            inherited_ocr,
                             visited,
                             out,
                         );
@@ -661,29 +847,27 @@ fn resolve_name(doc: &Document, obj: &Object) -> Option<String> {
 }
 
 fn extract_op_text_hint(
-    doc: &Document,
-    font_dict: Option<&Dictionary>,
+    font_encoding: Option<&lopdf::Encoding<'_>>,
     operator: &str,
     operands: &[Object],
 ) -> Option<String> {
-    let font_encoding = font_dict.and_then(|dict| dict.get_font_encoding(doc).ok());
     let mut raw = String::new();
     match operator {
         "Tj" | "'" => {
             if let Some(Object::String(bytes, _)) = operands.first() {
-                append_decoded_bytes(&mut raw, bytes, font_encoding.as_ref());
+                append_decoded_bytes(&mut raw, bytes, font_encoding);
             }
         }
         "\"" => {
             if let Some(Object::String(bytes, _)) = operands.get(2) {
-                append_decoded_bytes(&mut raw, bytes, font_encoding.as_ref());
+                append_decoded_bytes(&mut raw, bytes, font_encoding);
             }
         }
         "TJ" => {
             if let Some(Object::Array(items)) = operands.first() {
                 for item in items {
                     if let Object::String(bytes, _) = item {
-                        append_decoded_bytes(&mut raw, bytes, font_encoding.as_ref());
+                        append_decoded_bytes(&mut raw, bytes, font_encoding);
                     }
                 }
             }
@@ -728,7 +912,7 @@ fn normalize_hint(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn number_value(obj: &Object) -> Option<f32> {
+pub(crate) fn number_value(obj: &Object) -> Option<f32> {
     match obj {
         Object::Integer(v) => Some(*v as f32),
         Object::Real(v) => Some(*v as f32),
@@ -736,7 +920,7 @@ fn number_value(obj: &Object) -> Option<f32> {
     }
 }
 
-fn parse_matrix_operands(operands: &[Object]) -> Option<[f32; 6]> {
+pub(crate) fn parse_matrix_operands(operands: &[Object]) -> Option<[f32; 6]> {
     if operands.len() < 6 {
         return None;
     }
@@ -751,7 +935,7 @@ fn parse_matrix_operands(operands: &[Object]) -> Option<[f32; 6]> {
 }
 
 /// Multiplies PDF row-vector transformation matrices `a * b` (apply `a` then `b`).
-fn multiply_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+pub(crate) fn multiply_matrix(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
     [
         a[0] * b[0] + a[1] * b[2],
         a[0] * b[1] + a[1] * b[3],
@@ -843,6 +1027,59 @@ mod tests {
         assert_eq!(ops[2].font_resource.as_deref(), Some("/F1"));
         assert_eq!(ops[2].raw_text_hint.as_deref(), Some("Again"));
         Ok(())
+    }
+
+    fn span_at(
+        op_index: usize,
+        text: &str,
+        left: f32,
+        bottom: f32,
+        right: f32,
+        top: f32,
+    ) -> TextSpan {
+        TextSpan {
+            id: TextSpanId {
+                page_index: 0,
+                object_index: op_index,
+                stream_op_index: Some(op_index),
+                stream_obj_id: None,
+            },
+            page_index: 0,
+            text: text.to_string(),
+            bbox: PdfRect::new(left, bottom, right, top),
+            font: FontInfo {
+                resource_name: Some("/F1".to_string()),
+                base_font: "Helvetica".to_string(),
+                size_pt: 10.0,
+                is_subset: false,
+                encoding: Some("WinAnsiEncoding".to_string()),
+                is_non_winansi: false,
+                is_embedded: Some(false),
+            },
+            editability: Editability::Direct,
+            is_ocr: false,
+            extra_stream_ops: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merges_adjacent_glyphs_into_rows_but_keeps_columns_and_lines_separate() {
+        let mut spans = Vec::new();
+        push_merged_span(&mut spans, span_at(1, "V", 10.0, 700.0, 16.0, 710.0));
+        push_merged_span(&mut spans, span_at(2, "o", 16.5, 700.0, 22.0, 710.0));
+        push_merged_span(&mut spans, span_at(3, "id", 22.5, 700.0, 29.0, 710.0));
+        push_merged_span(&mut spans, span_at(4, "PDF", 33.5, 700.0, 45.0, 710.0));
+        // New visual row stays separate.
+        push_merged_span(&mut spans, span_at(5, "Next", 10.0, 685.0, 34.0, 695.0));
+        // Nearby column jump stays separate.
+        push_merged_span(&mut spans, span_at(6, "Col", 70.0, 700.0, 90.0, 710.0));
+
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].text, "Void PDF");
+        assert_eq!(spans[0].extra_stream_ops, vec![2, 3, 4]);
+        assert_eq!(spans[0].bbox, PdfRect::new(10.0, 700.0, 45.0, 710.0));
+        assert_eq!(spans[1].text, "Next");
+        assert_eq!(spans[2].text, "Col");
     }
 
     #[test]

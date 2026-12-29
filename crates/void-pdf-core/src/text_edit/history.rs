@@ -2,19 +2,40 @@
 
 use std::collections::VecDeque;
 
+use super::annotate::AnnotationPatch;
 use super::mutate::PageStreamPatch;
+use crate::ocr::OcrPatch;
 
 /// Default maximum number of undo steps retained per open document.
 pub const DEFAULT_MAX_HISTORY: usize = 50;
+
+/// Reversible page edit stored inside [`EditHistory`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryAction {
+    Stream(PageStreamPatch),
+    Annots(AnnotationPatch),
+    Ocr(OcrPatch),
+}
+
+impl HistoryAction {
+    pub fn page_index(&self) -> usize {
+        match self {
+            Self::Stream(p) => p.page_index,
+            Self::Annots(p) => p.page_index,
+            Self::Ocr(p) => p.page_index,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct HistoryEntry {
     before_state_id: u64,
     after_state_id: u64,
-    patch: PageStreamPatch,
+    action: HistoryAction,
 }
 
-/// Tracks reversible page-stream patches and whether the current state matches the last save.
+/// Tracks reversible page-stream and annotation patches and whether the current state matches
+/// the last save.
 ///
 /// Each distinct document state receives a unique monotonic `state_id`, so undoing back to a
 /// saved state clears `is_dirty()` while branching onto a new edit never falsely reads clean.
@@ -46,8 +67,13 @@ impl EditHistory {
         }
     }
 
-    /// Records a newly applied patch and clears the redo stack.
+    /// Records a newly applied stream patch and clears the redo stack.
     pub fn push(&mut self, patch: PageStreamPatch) {
+        self.push_action(HistoryAction::Stream(patch));
+    }
+
+    /// Records a newly applied reversible action and clears the redo stack.
+    pub fn push_action(&mut self, action: HistoryAction) {
         let before_state_id = self.current_state_id;
         let after_state_id = self.next_state_id;
         self.next_state_id = self.next_state_id.saturating_add(1);
@@ -60,26 +86,52 @@ impl EditHistory {
         self.undo_stack.push_back(HistoryEntry {
             before_state_id,
             after_state_id,
-            patch,
+            action,
         });
     }
 
-    /// Pops the most recent patch for undo and returns a clone of it.
-    pub fn pop_undo(&mut self) -> Option<PageStreamPatch> {
-        let entry = self.undo_stack.pop_back()?;
-        self.current_state_id = entry.before_state_id;
-        let patch = entry.patch.clone();
-        self.redo_stack.push(entry);
-        Some(patch)
+    /// Marks a non-undoable structural change (rotate/delete/reorder pages): clears undo/redo
+    /// and guarantees `is_dirty()` returns `true` until the next save.
+    pub fn mark_structural_change(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        let next = self.next_state_id;
+        self.next_state_id = self.next_state_id.saturating_add(1);
+        self.current_state_id = next;
     }
 
-    /// Pops the most recently undone patch for redo and returns a clone of it.
-    pub fn pop_redo(&mut self) -> Option<PageStreamPatch> {
+    /// Pops the most recent action for undo and returns a clone of it.
+    pub fn pop_undo_action(&mut self) -> Option<HistoryAction> {
+        let entry = self.undo_stack.pop_back()?;
+        self.current_state_id = entry.before_state_id;
+        let action = entry.action.clone();
+        self.redo_stack.push(entry);
+        Some(action)
+    }
+
+    /// Pops the most recently undone action for redo and returns a clone of it.
+    pub fn pop_redo_action(&mut self) -> Option<HistoryAction> {
         let entry = self.redo_stack.pop()?;
         self.current_state_id = entry.after_state_id;
-        let patch = entry.patch.clone();
+        let action = entry.action.clone();
         self.undo_stack.push_back(entry);
-        Some(patch)
+        Some(action)
+    }
+
+    /// Pops the most recent stream patch for undo (retained for existing callers/tests).
+    pub fn pop_undo(&mut self) -> Option<PageStreamPatch> {
+        match self.pop_undo_action()? {
+            HistoryAction::Stream(p) => Some(p),
+            HistoryAction::Annots(_) | HistoryAction::Ocr(_) => None,
+        }
+    }
+
+    /// Pops the most recently undone stream patch for redo (retained for existing callers/tests).
+    pub fn pop_redo(&mut self) -> Option<PageStreamPatch> {
+        match self.pop_redo_action()? {
+            HistoryAction::Stream(p) => Some(p),
+            HistoryAction::Annots(_) | HistoryAction::Ocr(_) => None,
+        }
     }
 
     pub fn can_undo(&self) -> bool {

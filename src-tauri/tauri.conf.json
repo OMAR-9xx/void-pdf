@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Void PDF",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.voidpdf.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "Void PDF",
-        "width": 1200,
-        "height": 840,
-        "minWidth": 720,
-        "minHeight": 500,
+        "width": 1180,
+        "height": 760,
+        "minWidth": 640,
+        "minHeight": 480,
+        "center": true,
         "visible": false,
         "decorations": false,
         "dragDropEnabled": true,
@@ -28,8 +29,11 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
     "targets": "all",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"]
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "resources": {
+      "../vendor/pdfium/bin/pdfium.dll": "pdfium.dll"
+    }
   }
 }

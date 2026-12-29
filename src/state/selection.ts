@@ -25,7 +25,8 @@ export function clampMenuPosition(
 }
 
 export function isSpanEditable(span: TextSpan | null | undefined): span is TextSpan {
-  return Boolean(span && !isUnsupportedEditability(span.editability));
+  // OCR spans are flagged Unsupported for normal edits but support Scan Patch.
+  return Boolean(span && (span.is_ocr || !isUnsupportedEditability(span.editability)));
 }
 
 export type SelectionMenuActionId = "copy" | "search" | "edit";

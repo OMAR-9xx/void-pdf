@@ -17,17 +17,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
 use pdfium_render::prelude::{
-    PdfColor, PdfDocument, PdfPage, PdfPageIndex, PdfPageRenderRotation, PdfRenderConfig,
-    PdfSearchDirection, PdfSearchOptions, Pdfium,
+    PdfBookmark, PdfColor, PdfDocument, PdfPage, PdfPageIndex, PdfPageRenderRotation,
+    PdfRenderConfig, PdfSearchDirection, PdfSearchOptions, Pdfium,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::ocr::{
+    OcrCoverStyle, OcrLayerResult, OcrPageStatus, OcrWord, Standard14Font,
+    cover_and_replace_ocr_word as cover_replace_ocr_word, cover_and_replace_text,
+    detect_scanned_page, inject_ocr_text_layer_with_patch, sample_background_rgb,
+};
+use crate::pdf_ops::{MergeSource, SplitMode, merge, parse_page_ranges, remove, reorder, split};
+use crate::text_edit::mutate::resolve_fallback_standard_font;
 use crate::text_edit::{
-    EditHistory, PageTextMap, PdfRect, SearchMatch, TextSpanId, apply_text_edit,
-    extract_page_text as extract_page_text_map, merge_same_line_rects, replace_stream_content,
+    AnnotationKind, EditHistory, Editability, HistoryAction, OutlineItem, PageAnnotation,
+    PageTextMap, PdfRect, SearchMatch, TextSpanId, TextStyleOverride,
+    add_markup_annotation, add_text_box as add_page_text_box, apply_annotation_patch,
+    apply_text_edit_styled, extract_page_text as extract_page_text_map, list_markup_annotations,
+    merge_same_line_rects, remove_annotation as remove_page_annotation, replace_page_content,
+    replace_stream_content,
 };
 
 use super::cache::{
@@ -61,6 +72,25 @@ pub struct RenderedImage {
     pub rgba: Vec<u8>,
 }
 
+/// Raw BGRA pixels plus page geometry for on-demand OCR (never cached).
+#[derive(Debug)]
+pub struct OcrPageRaster {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub geometry: PageGeometry,
+}
+
+/// Result of injecting a page OCR layer, including refreshed edit/history state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OcrApplyResult {
+    pub layer: OcrLayerResult,
+    pub edit: EditResult,
+}
+
+/// Target rasterization DPI for on-demand OCR and background sampling.
+const OCR_RENDER_DPI: f32 = 300.0;
+
 /// Refreshed page text and history state returned after an edit, undo, or redo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditResult {
@@ -69,6 +99,13 @@ pub struct EditResult {
     pub is_dirty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+}
+
+/// Refreshed state plus the newly allocated indirect object id for a markup annotation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationResult {
+    pub edit: EditResult,
+    pub annot_id: (u32, u16),
 }
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -110,6 +147,42 @@ enum WorkerCommand {
         page_index: usize,
         reply: Sender<Result<PageTextMap, AppError>>,
     },
+    DetectPageOcrStatus {
+        doc_id: DocId,
+        page_index: usize,
+        reply: Sender<Result<OcrPageStatus, AppError>>,
+    },
+    RenderPageBgraForOcr {
+        doc_id: DocId,
+        page_index: usize,
+        reply: Sender<Result<OcrPageRaster, AppError>>,
+    },
+    ApplyOcrLayer {
+        doc_id: DocId,
+        page_index: usize,
+        words: Vec<OcrWord>,
+        reply: Sender<Result<OcrApplyResult, AppError>>,
+    },
+    SamplePageBgColor {
+        doc_id: DocId,
+        page_index: usize,
+        rect: PdfRect,
+        reply: Sender<Result<[f32; 3], AppError>>,
+    },
+    CoverAndReplaceOcrWord {
+        doc_id: DocId,
+        page_index: usize,
+        target_rect: PdfRect,
+        original_text: String,
+        new_text: String,
+        style: OcrCoverStyle,
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    ListPageAnnotations {
+        doc_id: DocId,
+        page_index: usize,
+        reply: Sender<Result<Vec<PageAnnotation>, AppError>>,
+    },
     SearchDocument {
         doc_id: DocId,
         query: String,
@@ -121,7 +194,73 @@ enum WorkerCommand {
         page_index: usize,
         span_id: TextSpanId,
         new_text: String,
+        style: Option<TextStyleOverride>,
         reply: Sender<Result<EditResult, AppError>>,
+    },
+    AddAnnotation {
+        doc_id: DocId,
+        page_index: usize,
+        kind: AnnotationKind,
+        rects: Vec<PdfRect>,
+        color_rgb: [f32; 3],
+        reply: Sender<Result<AnnotationResult, AppError>>,
+    },
+    RemoveAnnotation {
+        doc_id: DocId,
+        page_index: usize,
+        annot_id: (u32, u16),
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    AddTextBox {
+        doc_id: DocId,
+        page_index: usize,
+        x: f32,
+        y: f32,
+        text: String,
+        font_family: String,
+        font_size: f32,
+        color_rgb: [f32; 3],
+        bold: bool,
+        italic: bool,
+        reply: Sender<Result<EditResult, AppError>>,
+    },
+    RotatePage {
+        doc_id: DocId,
+        page_index: usize,
+        degrees: i32,
+        reply: Sender<Result<DocumentMeta, AppError>>,
+    },
+    DeletePages {
+        doc_id: DocId,
+        page_indices: Vec<usize>,
+        reply: Sender<Result<DocumentMeta, AppError>>,
+    },
+    ReorderPages {
+        doc_id: DocId,
+        new_order: Vec<usize>,
+        reply: Sender<Result<DocumentMeta, AppError>>,
+    },
+    SplitDocument {
+        doc_id: DocId,
+        range_spec: String,
+        output_path: PathBuf,
+        reply: Sender<Result<PathBuf, AppError>>,
+    },
+    MergeDocuments {
+        input_paths: Vec<PathBuf>,
+        output_path: PathBuf,
+        reply: Sender<Result<PathBuf, AppError>>,
+    },
+    GetOutline {
+        doc_id: DocId,
+        reply: Sender<Result<Vec<OutlineItem>, AppError>>,
+    },
+    ExportPagePng {
+        doc_id: DocId,
+        page_index: usize,
+        scale: f32,
+        output_path: PathBuf,
+        reply: Sender<Result<PathBuf, AppError>>,
     },
     Undo {
         doc_id: DocId,
@@ -136,6 +275,8 @@ enum WorkerCommand {
         target_path: Option<PathBuf>,
         reply: Sender<Result<PathBuf, AppError>>,
     },
+    #[cfg(test)]
+    PanicForTest,
     Shutdown,
 }
 
@@ -157,6 +298,8 @@ pub struct RenderWorker {
 
 struct RenderWorkerInner {
     commands: Sender<WorkerCommand>,
+    /// Interactive commands (page/bitmap renders) checked ahead of background text extraction.
+    urgent_commands: Sender<WorkerCommand>,
     page_cache: Arc<Mutex<BitmapCache>>,
     thumb_cache: Arc<Mutex<BitmapCache>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -167,6 +310,7 @@ impl RenderWorker {
     /// on the first document open so a missing library returns a normal error.
     pub fn spawn() -> Result<Self, AppError> {
         let (command_tx, command_rx) = unbounded();
+        let (urgent_tx, urgent_rx) = unbounded();
         let page_cache = Arc::new(Mutex::new(BitmapCache::new(
             PAGE_CACHE_ENTRIES,
             PAGE_CACHE_BYTES,
@@ -180,11 +324,14 @@ impl RenderWorker {
 
         let thread = std::thread::Builder::new()
             .name("pdfium-worker".to_string())
-            .spawn(move || worker_main(command_rx, page_cache_worker, thumb_cache_worker))?;
+            .spawn(move || {
+                worker_main(urgent_rx, command_rx, page_cache_worker, thumb_cache_worker)
+            })?;
 
         Ok(Self {
             inner: Arc::new(RenderWorkerInner {
                 commands: command_tx,
+                urgent_commands: urgent_tx,
                 page_cache,
                 thumb_cache,
                 thread: Mutex::new(Some(thread)),
@@ -275,13 +422,19 @@ impl RenderWorker {
         }
 
         let (tx, rx) = bounded(1);
-        self.send(WorkerCommand::RenderPagePng {
+        let cmd = WorkerCommand::RenderPagePng {
             doc_id,
             page_index,
             scale_bucket: bucket,
             target_width_px: width_override,
             reply: tx,
-        })?;
+        };
+        // Active page renders jump ahead of queued background text extraction; thumbnails don't.
+        if width_override.is_some_and(|w| w <= THUMBNAIL_MAX_WIDTH_PX) {
+            self.send(cmd)?;
+        } else {
+            self.send_urgent(cmd)?;
+        }
         self.recv(rx)?
     }
 
@@ -293,7 +446,7 @@ impl RenderWorker {
         target_width_px: u32,
     ) -> Result<RenderedImage, AppError> {
         let (tx, rx) = bounded(1);
-        self.send(WorkerCommand::RenderPageRgba {
+        self.send_urgent(WorkerCommand::RenderPageRgba {
             doc_id,
             page_index,
             target_width_px,
@@ -310,6 +463,109 @@ impl RenderWorker {
     ) -> Result<PageTextMap, AppError> {
         let (tx, rx) = bounded(1);
         self.send(WorkerCommand::ExtractPageText {
+            doc_id,
+            page_index,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Returns scan/OCR-layer diagnostics for one page without mutating the document.
+    pub fn detect_page_ocr_status(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+    ) -> Result<OcrPageStatus, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::DetectPageOcrStatus {
+            doc_id,
+            page_index,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Rasterizes one page to uncached BGRA pixels for on-demand Windows OCR.
+    pub fn render_page_bgra_for_ocr(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+    ) -> Result<OcrPageRaster, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::RenderPageBgraForOcr {
+            doc_id,
+            page_index,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Injects an invisible OCR text layer for `words` as an undoable edit.
+    pub fn apply_ocr_layer(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        words: Vec<OcrWord>,
+    ) -> Result<OcrApplyResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::ApplyOcrLayer {
+            doc_id,
+            page_index,
+            words,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Samples median background RGB around `rect` from an uncached OCR-DPI render.
+    pub fn sample_page_bg_color(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        rect: PdfRect,
+    ) -> Result<[f32; 3], AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::SamplePageBgColor {
+            doc_id,
+            page_index,
+            rect,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Applies a Cover & Replace edit to a scanned word as an undoable page patch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cover_and_replace_ocr_word(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        target_rect: PdfRect,
+        original_text: impl Into<String>,
+        new_text: impl Into<String>,
+        style: OcrCoverStyle,
+    ) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::CoverAndReplaceOcrWord {
+            doc_id,
+            page_index,
+            target_rect,
+            original_text: original_text.into(),
+            new_text: new_text.into(),
+            style,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Lists indirect markup annotations (`Highlight`, `Underline`, `StrikeOut`) on one page.
+    pub fn list_page_annotations(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+    ) -> Result<Vec<PageAnnotation>, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::ListPageAnnotations {
             doc_id,
             page_index,
             reply: tx,
@@ -347,12 +603,201 @@ impl RenderWorker {
         span_id: TextSpanId,
         new_text: impl Into<String>,
     ) -> Result<EditResult, AppError> {
+        self.edit_text_span_styled(doc_id, page_index, span_id, new_text, None)
+    }
+
+    /// Replaces `span_id`'s text with optional font/size/color overrides.
+    pub fn edit_text_span_styled(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        span_id: TextSpanId,
+        new_text: impl Into<String>,
+        style: Option<TextStyleOverride>,
+    ) -> Result<EditResult, AppError> {
         let (tx, rx) = bounded(1);
         self.send(WorkerCommand::EditTextSpan {
             doc_id,
             page_index,
             span_id,
             new_text: new_text.into(),
+            style,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Adds a real ISO markup annotation (`Highlight`, `Underline`, or `StrikeOut`) to `page_index`.
+    pub fn add_annotation(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        kind: AnnotationKind,
+        rects: Vec<PdfRect>,
+        color_rgb: [f32; 3],
+    ) -> Result<AnnotationResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::AddAnnotation {
+            doc_id,
+            page_index,
+            kind,
+            rects,
+            color_rgb,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Removes an annotation by indirect object id from `page_index`.
+    pub fn remove_annotation(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        annot_id: (u32, u16),
+    ) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::RemoveAnnotation {
+            doc_id,
+            page_index,
+            annot_id,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Appends a standalone WinAnsi text box at `(x, y)` PDF points on `page_index`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_box(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        font_family: impl Into<String>,
+        font_size: f32,
+        color_rgb: [f32; 3],
+        bold: bool,
+        italic: bool,
+    ) -> Result<EditResult, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::AddTextBox {
+            doc_id,
+            page_index,
+            x,
+            y,
+            text: text.into(),
+            font_family: font_family.into(),
+            font_size,
+            color_rgb,
+            bold,
+            italic,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Rotates `page_index` by `degrees` (`90`, `180`, or `270` CW) and reloads PDFium.
+    pub fn rotate_page(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        degrees: i32,
+    ) -> Result<DocumentMeta, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::RotatePage {
+            doc_id,
+            page_index,
+            degrees,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Deletes the given 0-based `page_indices` (rejects deleting the last remaining page).
+    pub fn delete_pages(
+        &self,
+        doc_id: DocId,
+        page_indices: Vec<usize>,
+    ) -> Result<DocumentMeta, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::DeletePages {
+            doc_id,
+            page_indices,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Reorders pages according to the 0-based permutation `new_order`.
+    pub fn reorder_pages(
+        &self,
+        doc_id: DocId,
+        new_order: Vec<usize>,
+    ) -> Result<DocumentMeta, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::ReorderPages {
+            doc_id,
+            new_order,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Extracts pages matching `range_spec` (e.g. `"1-3, 5"`) from the active document
+    /// (including unsaved edits) and writes the result atomically to `output_path`.
+    pub fn split_document(
+        &self,
+        doc_id: DocId,
+        range_spec: String,
+        output_path: PathBuf,
+    ) -> Result<PathBuf, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::SplitDocument {
+            doc_id,
+            range_spec,
+            output_path,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Merges 2+ PDF files in order and writes the result atomically to `output_path`.
+    pub fn merge_documents(
+        &self,
+        input_paths: Vec<PathBuf>,
+        output_path: PathBuf,
+    ) -> Result<PathBuf, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::MergeDocuments {
+            input_paths,
+            output_path,
+            reply: tx,
+        })?;
+        self.recv(rx)?
+    }
+
+    /// Extracts the document's nested bookmark/outline tree via PDFium.
+    pub fn get_outline(&self, doc_id: DocId) -> Result<Vec<OutlineItem>, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::GetOutline { doc_id, reply: tx })?;
+        self.recv(rx)?
+    }
+
+    /// Renders `page_index` at `scale` (e.g. `2.0`–`4.0`) and writes a PNG atomically to `output_path`.
+    pub fn export_page_png(
+        &self,
+        doc_id: DocId,
+        page_index: usize,
+        scale: f32,
+        output_path: PathBuf,
+    ) -> Result<PathBuf, AppError> {
+        let (tx, rx) = bounded(1);
+        self.send(WorkerCommand::ExportPagePng {
+            doc_id,
+            page_index,
+            scale,
+            output_path,
             reply: tx,
         })?;
         self.recv(rx)?
@@ -387,8 +832,13 @@ impl RenderWorker {
         self.recv(rx)?
     }
 
+    #[cfg(test)]
+    pub(crate) fn panic_for_test(&self) -> Result<(), AppError> {
+        self.send(WorkerCommand::PanicForTest)
+    }
+
     pub fn shutdown(&self) {
-        let _ = self.inner.commands.send(WorkerCommand::Shutdown);
+        let _ = self.inner.urgent_commands.send(WorkerCommand::Shutdown);
         if let Ok(mut slot) = self.inner.thread.lock()
             && let Some(handle) = slot.take()
         {
@@ -411,6 +861,13 @@ impl RenderWorker {
             .map_err(|_| AppError::Renderer("PDF renderer worker stopped".to_string()))
     }
 
+    fn send_urgent(&self, cmd: WorkerCommand) -> Result<(), AppError> {
+        self.inner
+            .urgent_commands
+            .send(cmd)
+            .map_err(|_| AppError::Renderer("PDF renderer worker stopped".to_string()))
+    }
+
     fn recv<T>(&self, rx: Receiver<T>) -> Result<T, AppError> {
         rx.recv()
             .map_err(|_| AppError::Renderer("PDF renderer worker dropped reply".to_string()))
@@ -419,7 +876,7 @@ impl RenderWorker {
 
 impl Drop for RenderWorkerInner {
     fn drop(&mut self) {
-        let _ = self.commands.send(WorkerCommand::Shutdown);
+        let _ = self.urgent_commands.send(WorkerCommand::Shutdown);
         if let Ok(mut slot) = self.thread.lock()
             && let Some(handle) = slot.take()
         {
@@ -428,7 +885,30 @@ impl Drop for RenderWorkerInner {
     }
 }
 
+/// Blocks until a command arrives, preferring the urgent channel whenever both have work.
+fn next_command(
+    urgent: &Receiver<WorkerCommand>,
+    commands: &Receiver<WorkerCommand>,
+) -> Option<WorkerCommand> {
+    match urgent.try_recv() {
+        Ok(command) => return Some(command),
+        Err(TryRecvError::Disconnected) => return commands.recv().ok(),
+        Err(TryRecvError::Empty) => {}
+    }
+    select! {
+        recv(urgent) -> msg => match msg {
+            Ok(command) => Some(command),
+            Err(_) => commands.recv().ok(),
+        },
+        recv(commands) -> msg => match msg {
+            Ok(command) => Some(command),
+            Err(_) => urgent.recv().ok(),
+        },
+    }
+}
+
 fn worker_main(
+    urgent_commands: Receiver<WorkerCommand>,
     commands: Receiver<WorkerCommand>,
     page_cache: Arc<Mutex<BitmapCache>>,
     thumb_cache: Arc<Mutex<BitmapCache>>,
@@ -436,9 +916,12 @@ fn worker_main(
     let mut pdfium: Option<&'static Pdfium> = None;
     let mut documents: HashMap<DocId, OpenEntry> = HashMap::new();
 
-    while let Ok(command) = commands.recv() {
-        match command {
-            WorkerCommand::Shutdown => break,
+    while let Some(command) = next_command(&urgent_commands, &commands) {
+        if matches!(&command, WorkerCommand::Shutdown) {
+            break;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match command {
+            WorkerCommand::Shutdown => {}
             WorkerCommand::OpenDocument {
                 doc_id,
                 path,
@@ -570,6 +1053,110 @@ fn worker_main(
                 };
                 let _ = reply.send(result);
             }
+            WorkerCommand::DetectPageOcrStatus {
+                doc_id,
+                page_index,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => ocr_status_from_entry(entry, page_index),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::RenderPageBgraForOcr {
+                doc_id,
+                page_index,
+                reply,
+            } => {
+                let result = match documents.get(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => render_page_bgra_for_ocr(&entry.doc, &entry.meta, page_index),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::ApplyOcrLayer {
+                doc_id,
+                page_index,
+                words,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => apply_entry_ocr_layer(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        &words,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::SamplePageBgColor {
+                doc_id,
+                page_index,
+                rect,
+                reply,
+            } => {
+                let result = match documents.get(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => render_page_bgra_for_ocr(&entry.doc, &entry.meta, page_index)
+                        .map(|raster| sample_page_bg_from_raster(&raster, rect)),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::CoverAndReplaceOcrWord {
+                doc_id,
+                page_index,
+                target_rect,
+                original_text,
+                new_text,
+                style,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => cover_and_replace_entry_ocr_word(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        target_rect,
+                        &original_text,
+                        &new_text,
+                        &style,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::ListPageAnnotations {
+                doc_id,
+                page_index,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => list_annotations_from_entry(entry, page_index),
+                };
+                let _ = reply.send(result);
+            }
             WorkerCommand::SearchDocument {
                 doc_id,
                 query,
@@ -589,6 +1176,7 @@ fn worker_main(
                 page_index,
                 span_id,
                 new_text,
+                style,
                 reply,
             } => {
                 let result = match documents.get_mut(&doc_id) {
@@ -602,9 +1190,202 @@ fn worker_main(
                         page_index,
                         span_id,
                         &new_text,
+                        style.as_ref(),
                         &page_cache,
                         &thumb_cache,
                     ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::AddAnnotation {
+                doc_id,
+                page_index,
+                kind,
+                rects,
+                color_rgb,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => add_entry_annotation(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        kind,
+                        rects,
+                        color_rgb,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::RemoveAnnotation {
+                doc_id,
+                page_index,
+                annot_id,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => remove_entry_annotation(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        annot_id,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::AddTextBox {
+                doc_id,
+                page_index,
+                x,
+                y,
+                text,
+                font_family,
+                font_size,
+                color_rgb,
+                bold,
+                italic,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => add_entry_text_box(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        x,
+                        y,
+                        &text,
+                        &font_family,
+                        font_size,
+                        color_rgb,
+                        bold,
+                        italic,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::RotatePage {
+                doc_id,
+                page_index,
+                degrees,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => rotate_entry_page(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        page_index,
+                        degrees,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::DeletePages {
+                doc_id,
+                page_indices,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => delete_entry_pages(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        &page_indices,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::ReorderPages {
+                doc_id,
+                new_order,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => reorder_entry_pages(
+                        &mut pdfium,
+                        doc_id,
+                        entry,
+                        &new_order,
+                        &page_cache,
+                        &thumb_cache,
+                    ),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::SplitDocument {
+                doc_id,
+                range_spec,
+                output_path,
+                reply,
+            } => {
+                let result = match documents.get_mut(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => split_entry_document(entry, &range_spec, &output_path),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::MergeDocuments {
+                input_paths,
+                output_path,
+                reply,
+            } => {
+                let result = merge_path_documents(&input_paths, &output_path);
+                let _ = reply.send(result);
+            }
+            WorkerCommand::GetOutline { doc_id, reply } => {
+                let result = match documents.get(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => Ok(extract_outline(&entry.doc)),
+                };
+                let _ = reply.send(result);
+            }
+            WorkerCommand::ExportPagePng {
+                doc_id,
+                page_index,
+                scale,
+                output_path,
+                reply,
+            } => {
+                let result = match documents.get(&doc_id) {
+                    None => Err(AppError::InvalidInput(format!(
+                        "document {doc_id} is closed"
+                    ))),
+                    Some(entry) => export_entry_page_png(entry, page_index, scale, &output_path),
                 };
                 let _ = reply.send(result);
             }
@@ -653,6 +1434,18 @@ fn worker_main(
                 };
                 let _ = reply.send(result);
             }
+            #[cfg(test)]
+            WorkerCommand::PanicForTest => {
+                panic!("intentional RenderWorker test panic");
+            }
+        }));
+        if let Err(payload) = outcome {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            eprintln!("PDF renderer worker recovered from panic: {message}");
         }
     }
 
@@ -720,6 +1513,29 @@ fn extract_text_from_entry(
     }
     let page = entry.doc.pages().get(page_index as PdfPageIndex)?;
     extract_page_text_map(&page, page_index, entry.lopdf_doc.as_ref())
+}
+
+fn list_annotations_from_entry(
+    entry: &mut OpenEntry,
+    page_index: usize,
+) -> Result<Vec<PageAnnotation>, AppError> {
+    let page_count = usize::try_from(entry.doc.pages().len())
+        .map_err(|_| AppError::Pdf("invalid page count".to_string()))?;
+    if page_index >= page_count {
+        return Err(AppError::InvalidInput(format!(
+            "page {} is out of range",
+            page_index + 1
+        )));
+    }
+    if entry.lopdf_doc.is_none()
+        && let Some(bytes) = entry.source_bytes.take()
+    {
+        entry.lopdf_doc = lopdf::Document::load_mem(&bytes).ok();
+    }
+    let Some(doc) = entry.lopdf_doc.as_ref() else {
+        return Ok(Vec::new());
+    };
+    list_markup_annotations(doc, page_index)
 }
 
 fn search_entry_document(
@@ -811,6 +1627,7 @@ fn edit_entry_text_span(
     page_index: usize,
     span_id: TextSpanId,
     new_text: &str,
+    style: Option<&TextStyleOverride>,
     page_cache: &Arc<Mutex<BitmapCache>>,
     thumb_cache: &Arc<Mutex<BitmapCache>>,
 ) -> Result<EditResult, AppError> {
@@ -827,13 +1644,237 @@ fn edit_entry_text_span(
             ))
         })?;
 
-    let lopdf_doc = ensure_lopdf_doc(entry)?;
-    let patch = apply_text_edit(lopdf_doc, page_index, &span, new_text)?;
+    let direct = if span.id.stream_op_index.is_some()
+        && !matches!(span.editability, Editability::Unsupported { .. })
+    {
+        let lopdf_doc = ensure_lopdf_doc(entry)?;
+        apply_text_edit_styled(lopdf_doc, page_index, &span, new_text, style)
+    } else {
+        Err(AppError::InvalidInput(
+            "text span requires Cover & Replace fallback".to_string(),
+        ))
+    };
+
+    let patch = match direct {
+        Ok(patch) => {
+            if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+                if let Some(doc) = entry.lopdf_doc.as_mut() {
+                    let _ = replace_stream_content(
+                        doc,
+                        page_index,
+                        patch.stream_obj_id,
+                        patch.before_content,
+                    );
+                }
+                return Err(err);
+            }
+            entry.history.push(patch);
+            invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+            return build_edit_result(entry, page_index);
+        }
+        Err(primary_err) => {
+            // Unmapped / Unsupported / subsetted spans cannot be edited in place:
+            // fall back to Cover & Replace, but keep validation errors intact.
+            if matches!(primary_err, AppError::InvalidInput(ref msg)
+                if msg.contains("not supported by WinAnsi") || msg.contains("unsupported font family"))
+            {
+                return Err(primary_err);
+            }
+            let bg_rgb = render_page_bgra_for_ocr(&entry.doc, &entry.meta, page_index)
+                .map(|raster| sample_page_bg_from_raster(&raster, span.bbox))
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let (_, base_font) = resolve_fallback_standard_font(&span, style)?;
+            let font_size = style
+                .and_then(|s| s.font_size)
+                .filter(|size| size.is_finite())
+                .unwrap_or(span.font.size_pt)
+                .clamp(4.0, 200.0);
+            let fg_rgb = style
+                .and_then(|s| s.color_rgb)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let cover_style = OcrCoverStyle {
+                bg_rgb,
+                fg_rgb,
+                font_family: Standard14Font::from_pdf_name(base_font),
+                font_size,
+            };
+            let lopdf_doc = ensure_lopdf_doc(entry)?;
+            cover_and_replace_text(lopdf_doc, page_index, span.bbox, new_text, &cover_style)?
+        }
+    };
 
     if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
         if let Some(doc) = entry.lopdf_doc.as_mut() {
-            let _ =
-                replace_stream_content(doc, page_index, patch.stream_obj_id, patch.before_content);
+            let _ = replace_page_content(doc, page_index, patch.before_content);
+        }
+        return Err(err);
+    }
+
+    entry.history.push_action(HistoryAction::Ocr(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
+fn ocr_status_from_entry(
+    entry: &mut OpenEntry,
+    page_index: usize,
+) -> Result<OcrPageStatus, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    detect_scanned_page(lopdf_doc, page_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_entry_ocr_layer(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    words: &[OcrWord],
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<OcrApplyResult, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let (layer, patch) = inject_ocr_text_layer_with_patch(lopdf_doc, page_index, words)?;
+    if layer.words_added == 0 {
+        let edit = build_edit_result(entry, page_index)?;
+        return Ok(OcrApplyResult { layer, edit });
+    }
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = replace_page_content(doc, page_index, patch.before_content.clone());
+        }
+        return Err(err);
+    }
+
+    entry.history.push_action(HistoryAction::Ocr(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    let edit = build_edit_result(entry, page_index)?;
+    Ok(OcrApplyResult { layer, edit })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cover_and_replace_entry_ocr_word(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    target_rect: PdfRect,
+    original_text: &str,
+    new_text: &str,
+    style: &OcrCoverStyle,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let patch = cover_replace_ocr_word(
+        lopdf_doc,
+        page_index,
+        target_rect,
+        original_text,
+        new_text,
+        style,
+    )?;
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = replace_page_content(doc, page_index, patch.before_content.clone());
+        }
+        return Err(err);
+    }
+
+    entry.history.push_action(HistoryAction::Ocr(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_entry_annotation(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    kind: AnnotationKind,
+    rects: Vec<PdfRect>,
+    color_rgb: [f32; 3],
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<AnnotationResult, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let (patch, annot_id) = add_markup_annotation(lopdf_doc, page_index, kind, rects, color_rgb)?;
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = apply_annotation_patch(doc, page_index, patch.before_annots);
+        }
+        return Err(err);
+    }
+
+    entry.history.push_action(HistoryAction::Annots(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    let edit = build_edit_result(entry, page_index)?;
+    Ok(AnnotationResult { edit, annot_id })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_entry_annotation(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    annot_id: (u32, u16),
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let patch = remove_page_annotation(lopdf_doc, page_index, annot_id)?;
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = apply_annotation_patch(doc, page_index, patch.before_annots);
+        }
+        return Err(err);
+    }
+
+    entry.history.push_action(HistoryAction::Annots(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_entry_text_box(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    color_rgb: [f32; 3],
+    bold: bool,
+    italic: bool,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let patch = add_page_text_box(
+        lopdf_doc,
+        page_index,
+        x,
+        y,
+        text,
+        font_family,
+        font_size,
+        color_rgb,
+        bold,
+        italic,
+    )?;
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = replace_stream_content(doc, page_index, None, patch.before_content);
         }
         return Err(err);
     }
@@ -841,6 +1882,233 @@ fn edit_entry_text_span(
     entry.history.push(patch);
     invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
     build_edit_result(entry, page_index)
+}
+
+fn rotate_entry_page(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    degrees: i32,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<DocumentMeta, AppError> {
+    if !matches!(degrees, 90 | 180 | 270) {
+        return Err(AppError::InvalidInput(format!(
+            "rotation must be 90, 180, or 270 degrees (got {degrees})"
+        )));
+    }
+    let page_number = u32::try_from(page_index + 1)
+        .map_err(|_| AppError::InvalidInput("page index overflow".to_string()))?;
+    let lopdf_doc = ensure_lopdf_doc(entry)?;
+    let page_id = lopdf_doc
+        .get_pages()
+        .get(&page_number)
+        .copied()
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!("page {} is out of range", page_index + 1))
+        })?;
+
+    let prev_rotate = lopdf_doc
+        .get_dictionary(page_id)?
+        .get(b"Rotate")
+        .ok()
+        .cloned();
+    let current_deg = prev_rotate
+        .as_ref()
+        .and_then(|o| o.as_i64().ok())
+        .unwrap_or(0);
+    let next_deg = (current_deg + i64::from(degrees)).rem_euclid(360);
+    lopdf_doc
+        .get_dictionary_mut(page_id)?
+        .set("Rotate", lopdf::Object::Integer(next_deg));
+
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut()
+            && let Ok(dict) = doc.get_dictionary_mut(page_id)
+        {
+            match prev_rotate {
+                Some(v) => dict.set("Rotate", v),
+                None => {
+                    dict.remove(b"Rotate");
+                }
+            }
+        }
+        return Err(err);
+    }
+
+    entry.history.mark_structural_change();
+    invalidate_doc_caches(doc_id, page_cache, thumb_cache);
+    Ok(entry.meta.clone())
+}
+
+fn delete_entry_pages(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_indices: &[usize],
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<DocumentMeta, AppError> {
+    let one_based: Vec<usize> = page_indices.iter().map(|i| i + 1).collect();
+    let prev_bytes = serialize_lopdf_doc(entry)?;
+    let next_bytes = remove(&prev_bytes, &one_based)?;
+    replace_entry_from_bytes(
+        pdfium_slot,
+        doc_id,
+        entry,
+        next_bytes,
+        page_cache,
+        thumb_cache,
+    )
+}
+
+fn reorder_entry_pages(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    new_order: &[usize],
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<DocumentMeta, AppError> {
+    let one_based: Vec<usize> = new_order.iter().map(|i| i + 1).collect();
+    let prev_bytes = serialize_lopdf_doc(entry)?;
+    let next_bytes = reorder(&prev_bytes, &one_based)?;
+    replace_entry_from_bytes(
+        pdfium_slot,
+        doc_id,
+        entry,
+        next_bytes,
+        page_cache,
+        thumb_cache,
+    )
+}
+
+fn replace_entry_from_bytes(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    next_bytes: Vec<u8>,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<DocumentMeta, AppError> {
+    let next_lopdf = lopdf::Document::load_mem(&next_bytes)?;
+    let (new_doc, new_meta, _) = load_document(pdfium_slot, next_bytes)?;
+    entry.lopdf_doc = Some(next_lopdf);
+    entry.doc = new_doc;
+    entry.meta = new_meta;
+    entry.history.mark_structural_change();
+    invalidate_doc_caches(doc_id, page_cache, thumb_cache);
+    Ok(entry.meta.clone())
+}
+
+fn split_entry_document(
+    entry: &mut OpenEntry,
+    range_spec: &str,
+    output_path: &Path,
+) -> Result<PathBuf, AppError> {
+    let total = entry.meta.pages.len();
+    let pages = parse_page_ranges(range_spec, total)?;
+    let source_bytes = serialize_lopdf_doc(entry)?;
+    let parts = split(&source_bytes, &SplitMode::Ranges(vec![pages]))?;
+    let out_bytes = parts
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::InvalidRange("no pages selected for split".to_string()))?;
+    write_file_atomically(output_path, &out_bytes)?;
+    Ok(output_path.to_path_buf())
+}
+
+fn merge_path_documents(input_paths: &[PathBuf], output_path: &Path) -> Result<PathBuf, AppError> {
+    if input_paths.len() < 2 {
+        return Err(AppError::InvalidInput(
+            "select at least two PDF files to merge".to_string(),
+        ));
+    }
+    let mut buffers = Vec::with_capacity(input_paths.len());
+    for path in input_paths {
+        buffers.push(std::fs::read(path)?);
+    }
+    let sources: Vec<MergeSource<'_>> = buffers
+        .iter()
+        .map(|buf| MergeSource {
+            bytes: buf.as_slice(),
+            pages: None,
+        })
+        .collect();
+    let merged = merge(&sources)?;
+    write_file_atomically(output_path, &merged)?;
+    Ok(output_path.to_path_buf())
+}
+
+fn extract_outline(doc: &PdfDocument<'_>) -> Vec<OutlineItem> {
+    fn walk_siblings(node: Option<PdfBookmark<'_>>, depth: usize) -> Vec<OutlineItem> {
+        if depth > 32 {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        let mut current = node;
+        while let Some(bookmark) = current {
+            let title = bookmark.title().unwrap_or_default();
+            let page_index = bookmark
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .or_else(|| {
+                    bookmark.action().and_then(|a| {
+                        a.as_local_destination_action()
+                            .and_then(|l| l.destination().ok())
+                            .and_then(|d| d.page_index().ok())
+                    })
+                })
+                .map(|i| i as usize);
+            let children = walk_siblings(bookmark.first_child(), depth + 1);
+            items.push(OutlineItem {
+                title,
+                page_index,
+                children,
+            });
+            current = bookmark.next_sibling();
+        }
+        items
+    }
+    walk_siblings(doc.bookmarks().root(), 0)
+}
+
+fn export_entry_page_png(
+    entry: &OpenEntry,
+    page_index: usize,
+    scale: f32,
+    output_path: &Path,
+) -> Result<PathBuf, AppError> {
+    let page = entry.meta.pages.get(page_index).ok_or_else(|| {
+        AppError::InvalidInput(format!("page {} is out of range", page_index + 1))
+    })?;
+    let safe_scale = if scale.is_finite() {
+        scale.clamp(0.5, 6.0)
+    } else {
+        2.0
+    };
+    let width_px = target_width_from_scale_percent(
+        page.geometry.display_width(),
+        (safe_scale * 100.0).round() as u32,
+    );
+    let image = render_page(&entry.doc, page_index, width_px)?;
+    let png_bytes = encode_png(&image)?;
+    write_file_atomically(output_path, &png_bytes)?;
+    Ok(output_path.to_path_buf())
+}
+
+fn invalidate_doc_caches(
+    doc_id: DocId,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) {
+    if let Ok(mut cache) = page_cache.lock() {
+        cache.remove_doc(doc_id);
+    }
+    if let Ok(mut cache) = thumb_cache.lock() {
+        cache.remove_doc(doc_id);
+    }
 }
 
 fn apply_history_step(
@@ -851,36 +2119,85 @@ fn apply_history_step(
     page_cache: &Arc<Mutex<BitmapCache>>,
     thumb_cache: &Arc<Mutex<BitmapCache>>,
 ) -> Result<EditResult, AppError> {
-    let patch = if is_undo {
-        entry.history.pop_undo()
+    let action = if is_undo {
+        entry.history.pop_undo_action()
     } else {
-        entry.history.pop_redo()
+        entry.history.pop_redo_action()
     }
     .ok_or_else(|| {
-        let action = if is_undo { "undo" } else { "redo" };
-        AppError::InvalidInput(format!("nothing to {action}"))
+        let name = if is_undo { "undo" } else { "redo" };
+        AppError::InvalidInput(format!("nothing to {name}"))
     })?;
 
-    let (target_bytes, rollback_bytes) = if is_undo {
-        (patch.before_content.clone(), patch.after_content.clone())
-    } else {
-        (patch.after_content.clone(), patch.before_content.clone())
+    let page_index = action.page_index();
+    let result = match &action {
+        HistoryAction::Stream(patch) => {
+            let target_bytes = if is_undo {
+                patch.before_content.clone()
+            } else {
+                patch.after_content.clone()
+            };
+            ensure_lopdf_doc(entry)
+                .and_then(|doc| {
+                    replace_stream_content(doc, page_index, patch.stream_obj_id, target_bytes)
+                })
+                .and_then(|()| reload_entry_from_lopdf(pdfium_slot, entry))
+        }
+        HistoryAction::Annots(patch) => {
+            let target_annots = if is_undo {
+                patch.before_annots.clone()
+            } else {
+                patch.after_annots.clone()
+            };
+            ensure_lopdf_doc(entry)
+                .and_then(|doc| apply_annotation_patch(doc, page_index, target_annots))
+                .and_then(|()| reload_entry_from_lopdf(pdfium_slot, entry))
+        }
+        HistoryAction::Ocr(patch) => {
+            let target_content = if is_undo {
+                patch.before_content.clone()
+            } else {
+                patch.after_content.clone()
+            };
+            ensure_lopdf_doc(entry)
+                .and_then(|doc| replace_page_content(doc, page_index, target_content))
+                .and_then(|()| reload_entry_from_lopdf(pdfium_slot, entry))
+        }
     };
-    let page_index = patch.page_index;
-    let stream_obj_id = patch.stream_obj_id;
-
-    let result = ensure_lopdf_doc(entry)
-        .and_then(|doc| replace_stream_content(doc, page_index, stream_obj_id, target_bytes))
-        .and_then(|()| reload_entry_from_lopdf(pdfium_slot, entry));
 
     if let Err(err) = result {
         if let Some(doc) = entry.lopdf_doc.as_mut() {
-            let _ = replace_stream_content(doc, page_index, stream_obj_id, rollback_bytes);
+            match action {
+                HistoryAction::Stream(patch) => {
+                    let rollback = if is_undo {
+                        patch.after_content
+                    } else {
+                        patch.before_content
+                    };
+                    let _ = replace_stream_content(doc, page_index, patch.stream_obj_id, rollback);
+                }
+                HistoryAction::Annots(patch) => {
+                    let rollback = if is_undo {
+                        patch.after_annots
+                    } else {
+                        patch.before_annots
+                    };
+                    let _ = apply_annotation_patch(doc, page_index, rollback);
+                }
+                HistoryAction::Ocr(patch) => {
+                    let rollback = if is_undo {
+                        patch.after_content
+                    } else {
+                        patch.before_content
+                    };
+                    let _ = replace_page_content(doc, page_index, rollback);
+                }
+            }
         }
         if is_undo {
-            let _ = entry.history.pop_redo();
+            let _ = entry.history.pop_redo_action();
         } else {
-            let _ = entry.history.pop_undo();
+            let _ = entry.history.pop_undo_action();
         }
         return Err(err);
     }
@@ -1161,6 +2478,68 @@ fn render_page(
     })
 }
 
+/// Rasterizes a page to uncached BGRA for on-demand OCR (never touches display caches).
+fn render_page_bgra_for_ocr(
+    document: &PdfDocument<'static>,
+    meta: &DocumentMeta,
+    page_index: usize,
+) -> Result<OcrPageRaster, AppError> {
+    let geometry = meta
+        .pages
+        .get(page_index)
+        .map(|page| page.geometry)
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!("page {} is out of range", page_index + 1))
+        })?;
+    let target_width = ((geometry.display_width() / 72.0 * OCR_RENDER_DPI).round() as u32)
+        .clamp(1, MAX_RENDER_WIDTH_PX);
+    let rendered = render_page(document, page_index, target_width)?;
+    let width = rendered.width;
+    let height = rendered.height;
+    let mut bgra = rendered.rgba;
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(OcrPageRaster {
+        width,
+        height,
+        bgra,
+        geometry,
+    })
+}
+
+fn sample_page_bg_from_raster(raster: &OcrPageRaster, rect: PdfRect) -> [f32; 3] {
+    let rect = rect.normalized();
+    let corners = [
+        (rect.left, rect.bottom),
+        (rect.right, rect.bottom),
+        (rect.left, rect.top),
+        (rect.right, rect.top),
+    ];
+    let mut min_u = f32::INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let (u, v) = raster.geometry.pdf_to_display_normalized(x, y);
+        min_u = min_u.min(u);
+        min_v = min_v.min(v);
+        max_u = max_u.max(u);
+        max_v = max_v.max(v);
+    }
+    let width = raster.width as f32;
+    let height = raster.height as f32;
+    sample_background_rgb(
+        &raster.bgra,
+        raster.width,
+        raster.height,
+        min_u * width,
+        min_v * height,
+        (max_u - min_u) * width,
+        (max_v - min_v) * height,
+    )
+}
+
 fn encode_png(image: &RenderedImage) -> Result<Vec<u8>, AppError> {
     let mut out = Vec::new();
     {
@@ -1176,4 +2555,90 @@ fn encode_png(image: &RenderedImage) -> Result<Vec<u8>, AppError> {
             .map_err(|err| AppError::Renderer(format!("PNG encode error: {err}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdfium::locate_library;
+    use lopdf::dictionary;
+
+    fn blank_pdf() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![lopdf::Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn urgent_commands_are_dequeued_before_background_commands() {
+        let (bg_tx, bg_rx) = unbounded();
+        let (urgent_tx, urgent_rx) = unbounded();
+        let (bg_reply, _bg_rx) = bounded(1);
+        let (urgent_reply, _urgent_rx) = bounded(1);
+        bg_tx
+            .send(WorkerCommand::GetDocumentInfo {
+                doc_id: 1,
+                reply: bg_reply,
+            })
+            .unwrap();
+        urgent_tx
+            .send(WorkerCommand::GetDocumentInfo {
+                doc_id: 2,
+                reply: urgent_reply,
+            })
+            .unwrap();
+
+        match next_command(&urgent_rx, &bg_rx) {
+            Some(WorkerCommand::GetDocumentInfo { doc_id, .. }) => assert_eq!(doc_id, 2),
+            _ => panic!("expected urgent command first"),
+        }
+        match next_command(&urgent_rx, &bg_rx) {
+            Some(WorkerCommand::GetDocumentInfo { doc_id, .. }) => assert_eq!(doc_id, 1),
+            _ => panic!("expected background command second"),
+        }
+    }
+
+    #[test]
+    fn worker_recovers_after_command_panic_and_keeps_rendering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if locate_library().is_err() {
+            if std::env::var_os("PDFIUM_REQUIRE").is_some() {
+                return Err("PDFium is required but unavailable".into());
+            }
+            return Ok(());
+        }
+
+        let worker = RenderWorker::spawn()?;
+        worker.open_document_bytes(1, blank_pdf()?)?;
+        worker.panic_for_test()?;
+        assert!(matches!(
+            worker.render_page_png(1, 99, 100),
+            Err(AppError::InvalidInput(_))
+        ));
+        let rendered = worker.render_page_rgba(1, 0, 90)?;
+        assert_eq!(rendered.width, 90);
+        assert_eq!(rendered.height, 135);
+        worker.shutdown();
+        Ok(())
+    }
 }

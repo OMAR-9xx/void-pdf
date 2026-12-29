@@ -9,6 +9,7 @@ export interface ShortcutHandlers {
   onCycleTab: (delta: 1 | -1) => void;
   onToggleEditMode: () => void;
   onFind: () => void;
+  onPrint: () => void;
   onSave: () => void;
   onSaveAs: () => void;
   onUndo: () => void;
@@ -73,6 +74,11 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
   if (handlers.hasDoc && mod && lower === "f") {
     event.preventDefault();
     handlers.onFind();
+    return true;
+  }
+  if (handlers.hasDoc && mod && lower === "p") {
+    event.preventDefault();
+    handlers.onPrint();
     return true;
   }
   if (handlers.hasDoc && mod && lower === "e") {

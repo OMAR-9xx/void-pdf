@@ -2,7 +2,36 @@ export type ThemeMode = "dark" | "light" | "high-contrast";
 
 export type ViewMode = "continuous" | "single";
 
+export type ViewLayout = "single" | "two-page";
+
 export type FitMode = "custom" | "fitWidth" | "fitPage";
+
+export type AnnotationKind = "Highlight" | "Underline" | "StrikeOut";
+
+export interface TextStyleOverride {
+  font_family?: string | null;
+  font_size?: number | null;
+  color_rgb?: [number, number, number] | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+}
+
+export interface OutlineItem {
+  title: string;
+  page_index: number | null;
+  children: OutlineItem[];
+}
+
+export interface AnnotationResult {
+  edit: EditResult;
+  annot_id: [number, number];
+}
+
+export interface PageAnnotation {
+  annot_id: [number, number];
+  kind: AnnotationKind;
+  rects: PdfRect[];
+}
 
 export interface PageInfo {
   widthPt: number;
@@ -65,6 +94,8 @@ export interface TextSpan {
   bbox: PdfRect;
   font: FontInfo;
   editability: Editability;
+  /** True when the span comes from an injected `/VoidOcr` invisible text layer. */
+  is_ocr?: boolean;
 }
 
 export interface PageTextMap {
@@ -95,6 +126,7 @@ export interface DocumentTab {
   zoom: number;
   fitMode: FitMode;
   viewMode: ViewMode;
+  viewLayout: ViewLayout;
   scrollOffset: ScrollOffset;
   error: string | null;
   editMode: boolean;
@@ -116,4 +148,43 @@ export interface PageLayout {
   slots: PageSlot[];
   contentWidth: number;
   contentHeight: number;
+}
+
+export interface OcrLanguage {
+  tag: string;
+  displayName: string;
+}
+
+export interface OcrPageStatus {
+  is_likely_scanned: boolean;
+  has_ocr_layer: boolean;
+  image_object_count: number;
+  text_char_count: number;
+}
+
+export interface OcrLayerResult {
+  page_index: number;
+  words_added: number;
+  skipped_non_winansi: number;
+}
+
+export interface OcrApplyResult {
+  layer: OcrLayerResult;
+  edit: EditResult;
+}
+
+export interface OcrProgressPayload {
+  docId: number;
+  current: number;
+  total: number;
+  pageIndex: number;
+  wordsAdded: number;
+  skippedNonWinansi: number;
+}
+
+export interface OcrCoverStyleInput {
+  bg_rgb: [number, number, number];
+  fg_rgb: [number, number, number];
+  font_family: string;
+  font_size: number;
 }

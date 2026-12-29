@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  displayNormalizedToPdf,
   fallbackReason,
   isUnsupportedEditability,
   pdfRectToOverlayStyle,
@@ -102,5 +103,68 @@ describe("pdfRectToOverlayStyle", () => {
     expect(shouldCommitSpanText("Hello", "Hello")).toBe(false);
     expect(shouldCommitSpanText("Hello", "World")).toBe(true);
     expect(shouldCommitSpanText("", "")).toBe(false);
+  });
+});
+
+describe("displayNormalizedToPdf", () => {
+  it("inverts the 0-degree mapping including the crop origin", () => {
+    const page: PageInfo = { widthPt: 200, heightPt: 300, rotation: 0, cropLeftPt: 50, cropBottomPt: 60 };
+    // u=0.25, v=0.75 -> a=0.25, b=0.25 -> x=50+50=100, y=60+75=135
+    const p = displayNormalizedToPdf(0.25, 0.75, page);
+    expectClose(p.x, 100, "x");
+    expectClose(p.y, 135, "y");
+  });
+
+  it("inverts 90/180/270 rotations using unrotated (swapped) dimensions", () => {
+    const r90: PageInfo = { widthPt: 300, heightPt: 200, rotation: 90, cropLeftPt: 50, cropBottomPt: 60 };
+    // 90 deg: a=v, b=u -> x=50+ (0.75*200)=200, y=60+(0.25*300)=135
+    const p90 = displayNormalizedToPdf(0.25, 0.75, r90);
+    expectClose(p90.x, 200, "x90");
+    expectClose(p90.y, 135, "y90");
+
+    const r180: PageInfo = { widthPt: 200, heightPt: 300, rotation: 180, cropLeftPt: 50, cropBottomPt: 60 };
+    // 180 deg: a=1-u=0.75, b=v=0.75 -> x=50+150=200, y=60+225=285
+    const p180 = displayNormalizedToPdf(0.25, 0.75, r180);
+    expectClose(p180.x, 200, "x180");
+    expectClose(p180.y, 285, "y180");
+
+    const r270: PageInfo = { widthPt: 300, heightPt: 200, rotation: 270, cropLeftPt: 50, cropBottomPt: 60 };
+    // 270 deg: a=1-v=0.25, b=1-u=0.75 -> x=50+50=100, y=60+225=285
+    const p270 = displayNormalizedToPdf(0.25, 0.75, r270);
+    expectClose(p270.x, 100, "x270");
+    expectClose(p270.y, 285, "y270");
+  });
+
+  it("round-trips every rotation against pdfRectToOverlayStyle", () => {
+    const bbox: PdfRect = { left: 80, bottom: 120, right: 210, top: 145 };
+    const rotations: number[] = [0, 90, 180, 270];
+    for (const rotation of rotations) {
+      const swaps = rotation === 90 || rotation === 270;
+      const page: PageInfo = {
+        widthPt: swaps ? 300 : 200,
+        heightPt: swaps ? 200 : 300,
+        rotation,
+        cropLeftPt: 50,
+        cropBottomPt: 60,
+      };
+      const style = pdfRectToOverlayStyle(bbox, page);
+      // Feed the rect's center back through the inverse mapping.
+      const u = (style.leftPct + style.widthPct / 2) / 100;
+      const v = (style.topPct + style.heightPct / 2) / 100;
+      const p = displayNormalizedToPdf(u, v, page);
+      const cx = (bbox.left + bbox.right) / 2;
+      const cy = (bbox.bottom + bbox.top) / 2;
+      expectClose(p.x, cx, `center x rot ${rotation}`);
+      expectClose(p.y, cy, `center y rot ${rotation}`);
+    }
+  });
+
+  it("keeps pre-fix (rotation-blind) math from passing: 90-degree click lands elsewhere", () => {
+    // Regression guard for the audit item: a 90-degree rotated page must NOT
+    // use display width/height directly. The old formula would give x=50+0.25*300=125.
+    const page: PageInfo = { widthPt: 300, heightPt: 200, rotation: 90, cropLeftPt: 50, cropBottomPt: 60 };
+    const p = displayNormalizedToPdf(0.25, 0.75, page);
+    expect(Math.abs(p.x - 125)).toBeGreaterThan(1);
+    expectClose(p.x, 200, "rotated x differs from naive mapping");
   });
 });

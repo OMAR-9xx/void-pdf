@@ -32,6 +32,7 @@ function makeHandlers(): ShortcutHandlers {
     onCycleTab: () => {},
     onToggleEditMode: () => {},
     onFind: () => {},
+    onPrint: () => {},
     onSave: () => {},
     onSaveAs: () => {},
     onUndo: () => {},
@@ -68,14 +69,17 @@ describe("selection context menu helpers", () => {
     const direct = makeSpan("Direct");
     const fallback = makeSpan({ RequiresFontFallback: { reason: "subset font" } });
     const unsupported = makeSpan({ Unsupported: { reason: "OCR layer" } });
+    const ocrSpan = { ...makeSpan({ Unsupported: { reason: "Invisible text object" } }), is_ocr: true };
 
     expect(isSpanEditable(direct)).toBe(true);
     expect(isSpanEditable(fallback)).toBe(true);
     expect(isSpanEditable(unsupported)).toBe(false);
+    expect(isSpanEditable(ocrSpan)).toBe(true);
 
     expect(getSelectionMenuActions(direct).map((a) => a.id)).toEqual(["copy", "search", "edit"]);
     expect(getSelectionMenuActions(fallback).map((a) => a.id)).toEqual(["copy", "search", "edit"]);
     expect(getSelectionMenuActions(unsupported).map((a) => a.id)).toEqual(["copy", "search"]);
+    expect(getSelectionMenuActions(ocrSpan).map((a) => a.id)).toEqual(["copy", "search", "edit"]);
     expect(getSelectionMenuActions(null).map((a) => a.id)).toEqual(["copy", "search"]);
   });
 });

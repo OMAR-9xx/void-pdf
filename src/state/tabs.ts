@@ -1,4 +1,12 @@
-import type { DocumentInfo, DocumentTab, FitMode, ScrollOffset, ViewMode } from "./types";
+import type {
+  DocumentInfo,
+  DocumentTab,
+  FitMode,
+  PageInfo,
+  ScrollOffset,
+  ViewLayout,
+  ViewMode,
+} from "./types";
 
 export interface TabsState {
   tabs: DocumentTab[];
@@ -6,13 +14,22 @@ export interface TabsState {
 }
 
 export type TabsAction =
-  | { type: "open"; doc: DocumentInfo; initialZoom?: number; initialFitMode?: FitMode }
+  | {
+      type: "open";
+      doc: DocumentInfo;
+      initialZoom?: number;
+      initialFitMode?: FitMode;
+      initialPage?: number;
+      initialViewLayout?: ViewLayout;
+    }
   | { type: "select"; docId: number }
   | { type: "close"; docId: number }
   | { type: "cycle"; delta: 1 | -1 }
   | { type: "setPage"; docId: number; page: number }
   | { type: "setZoom"; docId: number; zoom: number; fitMode: FitMode }
   | { type: "setViewMode"; docId: number; viewMode: ViewMode }
+  | { type: "setViewLayout"; docId: number; viewLayout: ViewLayout }
+  | { type: "setPages"; docId: number; pages: PageInfo[]; currentPage?: number }
   | { type: "setScroll"; docId: number; scrollOffset: ScrollOffset }
   | { type: "setError"; docId: number; error: string | null }
   | { type: "setEditMode"; docId: number; editMode: boolean }
@@ -50,10 +67,14 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
         path: action.doc.path,
         title: action.doc.title,
         pages: action.doc.pages,
-        currentPage: 0,
+        currentPage: Math.min(
+          Math.max(0, action.doc.pages.length - 1),
+          Math.max(0, action.initialPage ?? 0),
+        ),
         zoom: action.initialZoom ?? 1.0,
         fitMode: action.initialFitMode ?? "fitWidth",
         viewMode: "continuous",
+        viewLayout: action.initialViewLayout ?? "single",
         scrollOffset: { x: 0, y: 0 },
         error: null,
         editMode: false,
@@ -118,6 +139,31 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       return updateTab(state, action.docId, (tab) =>
         tab.viewMode === action.viewMode ? tab : { ...tab, viewMode: action.viewMode },
       );
+
+    case "setViewLayout":
+      return updateTab(state, action.docId, (tab) =>
+        tab.viewLayout === action.viewLayout ? tab : { ...tab, viewLayout: action.viewLayout },
+      );
+
+    case "setPages":
+      return updateTab(state, action.docId, (tab) => {
+        const nextVersions: Record<number, number> = {};
+        for (let i = 0; i < action.pages.length; i += 1) {
+          nextVersions[i] = (tab.pageVersions[i] ?? 0) + 1;
+        }
+        const maxPage = Math.max(0, action.pages.length - 1);
+        const targetPage = Math.min(maxPage, Math.max(0, action.currentPage ?? tab.currentPage));
+        return {
+          ...tab,
+          pages: action.pages,
+          currentPage: targetPage,
+          isDirty: true,
+          canUndo: false,
+          canRedo: false,
+          error: null,
+          pageVersions: nextVersions,
+        };
+      });
 
     case "setScroll":
       return updateTab(state, action.docId, (tab) =>

@@ -3,6 +3,7 @@ import {
   ChevronRight,
   File,
   Files,
+  Highlighter,
   Maximize2,
   Minus,
   MoveHorizontal,
@@ -10,13 +11,29 @@ import {
   Plus,
   Redo2,
   Save,
+  Strikethrough,
+  Type,
+  Underline,
   Undo2,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import type { FitMode, ViewMode } from "../state/types";
+import {
+  ANNOTATION_SWATCHES,
+  FONT_FAMILY_OPTIONS,
+  type EditColorId,
+  type EditTool,
+  type FontFamilyId,
+} from "../state/annotations";
+import type { FitMode, ViewLayout, ViewMode } from "../state/types";
+import { ColorPickerButton } from "./ColorPickerButton";
 import { ZoomMenu } from "./ZoomMenu";
 
 const IDLE_MS = 2500;
+
+/** Curated quick-pick font sizes (points); the free input accepts 6–144. */
+export const FONT_SIZE_PRESETS = [8, 10, 12, 14, 16, 18, 24, 36, 48];
+export const MIN_FONT_SIZE_PT = 6;
+export const MAX_FONT_SIZE_PT = 144;
 
 interface FloatingControlPillProps {
   pageCount: number;
@@ -24,7 +41,15 @@ interface FloatingControlPillProps {
   zoom: number;
   fitMode: FitMode;
   viewMode: ViewMode;
+  viewLayout: ViewLayout;
   editMode: boolean;
+  editTool: EditTool;
+  editColorId: EditColorId;
+  customColorHex: string;
+  editFontFamily: FontFamilyId;
+  editFontSize: number;
+  editBold: boolean;
+  editItalic: boolean;
   editingSpanActive: boolean;
   isDirty: boolean;
   canUndo: boolean;
@@ -35,7 +60,15 @@ interface FloatingControlPillProps {
   onSelectZoomPreset: (preset: number) => void;
   onSelectFit: (mode: "fitWidth" | "fitPage") => void;
   onSelectViewMode: (mode: ViewMode) => void;
+  onSelectViewLayout: (layout: ViewLayout) => void;
   onToggleEditMode: () => void;
+  onChangeEditTool: (tool: EditTool) => void;
+  onChangeEditColor: (colorId: EditColorId) => void;
+  onPickCustomColor: (hex: string) => void;
+  onChangeEditFontFamily: (family: FontFamilyId) => void;
+  onChangeEditFontSize: (size: number) => void;
+  onToggleEditBold: () => void;
+  onToggleEditItalic: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
@@ -47,7 +80,15 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   zoom,
   fitMode,
   viewMode,
+  viewLayout,
   editMode,
+  editTool,
+  editColorId,
+  customColorHex,
+  editFontFamily,
+  editFontSize,
+  editBold,
+  editItalic,
   editingSpanActive,
   isDirty,
   canUndo,
@@ -58,13 +99,27 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   onSelectZoomPreset,
   onSelectFit,
   onSelectViewMode,
+  onSelectViewLayout,
   onToggleEditMode,
+  onChangeEditTool,
+  onChangeEditColor,
+  onPickCustomColor,
+  onChangeEditFontFamily,
+  onChangeEditFontSize,
+  onToggleEditBold,
+  onToggleEditItalic,
   onUndo,
   onRedo,
   onSave,
 }: FloatingControlPillProps) {
   const [editingPage, setEditingPage] = useState(false);
   const [pageDraft, setPageDraft] = useState(String(currentPage + 1));
+  // Local draft so typing "1" then "0" never clamps mid-keystroke (the old
+  // controlled number input snapped "10" to 6 on the first keystroke).
+  const [sizeDraft, setSizeDraft] = useState(String(editFontSize));
+  useEffect(() => {
+    setSizeDraft(String(editFontSize));
+  }, [editFontSize]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [engaged, setEngaged] = useState(false);
   const [receded, setReceded] = useState(false);
@@ -134,11 +189,28 @@ export const FloatingControlPill = memo(function FloatingControlPill({
     }
   };
 
+  /** Clamps the draft to 6–144 pt and only then notifies the parent. */
+  const commitFontSize = (raw: string) => {
+    const parsed = Number.parseFloat(raw);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(MAX_FONT_SIZE_PT, Math.max(MIN_FONT_SIZE_PT, Math.round(parsed)))
+      : editFontSize;
+    onChangeEditFontSize(clamped);
+    setSizeDraft(String(clamped));
+  };
+
   const isVisible = !receded || menuOpen || editingPage || engaged || editingSpanActive;
 
+  const toolButtons: { id: EditTool; label: string; icon: React.ReactNode }[] = [
+    { id: "text", label: "Edit Text", icon: <Pencil size={12.5} strokeWidth={1.6} aria-hidden="true" /> },
+    { id: "addText", label: "Add Text", icon: <Type size={13} strokeWidth={1.6} aria-hidden="true" /> },
+    { id: "highlight", label: "Highlight", icon: <Highlighter size={13} strokeWidth={1.6} aria-hidden="true" /> },
+    { id: "underline", label: "Underline", icon: <Underline size={13} strokeWidth={1.6} aria-hidden="true" /> },
+    { id: "strikeOut", label: "Strikethrough", icon: <Strikethrough size={13} strokeWidth={1.6} aria-hidden="true" /> },
+  ];
+
   return (
-    <nav
-      aria-label="Reader controls"
+    <div
       onPointerEnter={() => setEngaged(true)}
       onPointerLeave={() => setEngaged(false)}
       onFocusCapture={() => setEngaged(true)}
@@ -148,13 +220,184 @@ export const FloatingControlPill = memo(function FloatingControlPill({
         }
       }}
       className={[
-        "glass-surface ease-studio absolute bottom-5 left-1/2 z-40 flex h-10 max-w-[calc(100vw-24px)] -translate-x-1/2 flex-nowrap items-center rounded-full border border-border-glass shadow-floating transition-[opacity,transform] duration-300",
-        editMode
-          ? "gap-0.5 px-1.5 sm:gap-1 sm:px-2"
-          : "gap-0.5 px-1.5 sm:px-2",
+        "ease-studio absolute bottom-4 left-1/2 z-30 flex max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5 transition-[opacity,transform] duration-300",
         isVisible ? "translate-y-0 opacity-100" : "translate-y-1.5 opacity-25 hover:opacity-100",
       ].join(" ")}
     >
+      {/* Contextual compact edit toolbar strip */}
+      {editMode && (
+        <div
+          role="toolbar"
+          aria-label="Edit tools"
+          data-testid="edit-toolbar"
+          data-edit-toolbar=""
+          className="glass-surface-strong animate-menu-rise flex h-8 max-w-[calc(100vw-24px)] flex-nowrap items-center gap-1 overflow-x-auto no-scrollbar rounded-full border border-border-glass px-2 shadow-menu"
+        >
+          {toolButtons.map((tool) => {
+            const active = editTool === tool.id;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                aria-label={tool.label}
+                aria-pressed={active}
+                title={tool.label}
+                onClick={() => onChangeEditTool(tool.id)}
+                className={[
+                  "flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors duration-150",
+                  active
+                    ? "bg-accent-soft text-accent"
+                    : "text-secondary hover:bg-hover hover:text-primary",
+                ].join(" ")}
+              >
+                {tool.icon}
+              </button>
+            );
+          })}
+
+          <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-border-subtle" />
+
+          <div role="radiogroup" aria-label="Color swatch" className="flex shrink-0 items-center gap-1">
+            {ANNOTATION_SWATCHES.map((sw) => {
+              const selected = editColorId === sw.id;
+              return (
+                <button
+                  key={sw.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={sw.label}
+                  title={sw.label}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => onChangeEditColor(sw.id)}
+                  className={[
+                    "h-3.5 w-3.5 shrink-0 rounded-full border transition-transform duration-150",
+                    sw.cssClass,
+                    selected
+                      ? "scale-110 border-primary ring-1 ring-primary/40"
+                      : "border-border-control hover:scale-105",
+                  ].join(" ")}
+                />
+              );
+            })}
+            {/* Native color picker trigger with hex readout; remembers last custom color. */}
+            <ColorPickerButton
+              value={customColorHex}
+              ariaLabel="Custom color"
+              className={[
+                "relative flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-transform duration-150",
+                editColorId === "custom"
+                  ? "scale-110 border-primary ring-1 ring-primary/40"
+                  : "border-border-control hover:scale-105",
+              ].join(" ")}
+              onChange={(hex) => {
+                onPickCustomColor(hex);
+                onChangeEditColor("custom");
+              }}
+            />
+            {editColorId === "custom" && (
+              <span className="shrink-0 font-mono text-[10px] text-muted" aria-hidden="true">
+                {customColorHex}
+              </span>
+            )}
+          </div>
+
+          {(editTool === "text" || editTool === "addText") && (
+            <>
+              <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-border-subtle" />
+              <select
+                aria-label="Font family"
+                value={editFontFamily}
+                onChange={(event) => onChangeEditFontFamily(event.target.value as FontFamilyId)}
+                className="h-5 shrink-0 rounded border border-border-control bg-raised px-1 text-[11px] text-primary outline-none"
+              >
+                {FONT_FAMILY_OPTIONS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min={MIN_FONT_SIZE_PT}
+                max={MAX_FONT_SIZE_PT}
+                aria-label="Font size"
+                value={sizeDraft}
+                onChange={(event) => setSizeDraft(event.target.value)}
+                onBlur={(event) => commitFontSize(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitFontSize(event.currentTarget.value);
+                    event.currentTarget.blur();
+                  }
+                }}
+                className="h-5 w-11 shrink-0 rounded border border-border-control bg-raised px-1 text-center font-mono text-[11px] text-primary tabular-nums outline-none"
+              />
+              <select
+                aria-label="Font size preset"
+                value=""
+                onChange={(event) => {
+                  const v = Number.parseFloat(event.target.value);
+                  if (Number.isFinite(v)) {
+                    onChangeEditFontSize(Math.min(MAX_FONT_SIZE_PT, Math.max(MIN_FONT_SIZE_PT, v)));
+                  }
+                }}
+                className="h-5 shrink-0 rounded border border-border-control bg-raised px-0.5 text-[11px] text-primary outline-none"
+              >
+                <option value="" disabled>
+                  Size
+                </option>
+                {FONT_SIZE_PRESETS.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                aria-label="Bold"
+                aria-pressed={editBold}
+                title="Bold"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={onToggleEditBold}
+                className={[
+                  "h-5 w-5 shrink-0 rounded font-mono text-[11px] font-bold transition-colors duration-150",
+                  editBold
+                    ? "bg-accent-soft text-accent"
+                    : "text-secondary hover:bg-hover hover:text-primary",
+                ].join(" ")}
+              >
+                B
+              </button>
+              <button
+                type="button"
+                aria-label="Italic"
+                aria-pressed={editItalic}
+                title="Italic"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={onToggleEditItalic}
+                className={[
+                  "h-5 w-5 shrink-0 rounded font-serif text-[11px] italic transition-colors duration-150",
+                  editItalic
+                    ? "bg-accent-soft text-accent"
+                    : "text-secondary hover:bg-hover hover:text-primary",
+                ].join(" ")}
+              >
+                I
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      <nav
+        aria-label="Reader controls"
+        className={[
+          "glass-surface flex h-10 max-w-[calc(100vw-24px)] flex-nowrap items-center rounded-full border border-border-glass shadow-floating",
+          editMode ? "gap-0.5 px-1.5 sm:gap-1 sm:px-2" : "gap-0.5 px-1.5 sm:px-2",
+        ].join(" ")}
+      >
       {/* Page navigation */}
       <PillIconButton
         disabled={currentPage <= 0}
@@ -217,8 +460,10 @@ export const FloatingControlPill = memo(function FloatingControlPill({
       <ZoomMenu
         zoom={zoom}
         fitMode={fitMode}
+        viewLayout={viewLayout}
         onSelectPreset={onSelectZoomPreset}
         onSelectFit={onSelectFit}
+        onSelectViewLayout={onSelectViewLayout}
         onOpenChange={setMenuOpen}
       />
 
@@ -296,7 +541,8 @@ export const FloatingControlPill = memo(function FloatingControlPill({
           </PillIconButton>
         </>
       )}
-    </nav>
+      </nav>
+    </div>
   );
 });
 

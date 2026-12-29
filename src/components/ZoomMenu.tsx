@@ -1,21 +1,25 @@
 import { ChevronDown } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
-import type { FitMode } from "../state/types";
+import type { FitMode, ViewLayout } from "../state/types";
 import { ZOOM_PRESETS } from "../state/zoom";
 
 interface ZoomMenuProps {
   zoom: number;
   fitMode: FitMode;
+  viewLayout: ViewLayout;
   onSelectPreset: (preset: number) => void;
   onSelectFit: (mode: "fitWidth" | "fitPage") => void;
+  onSelectViewLayout: (layout: ViewLayout) => void;
   onOpenChange?: (open: boolean) => void;
 }
 
 export const ZoomMenu = memo(function ZoomMenu({
   zoom,
   fitMode,
+  viewLayout,
   onSelectPreset,
   onSelectFit,
+  onSelectViewLayout,
   onOpenChange,
 }: ZoomMenuProps) {
   const [open, setOpen] = useState(false);
@@ -75,7 +79,7 @@ export const ZoomMenu = memo(function ZoomMenu({
       {open && (
         <div
           role="menu"
-          className="glass-surface-strong animate-menu-rise absolute bottom-[calc(100%+12px)] left-1/2 z-50 w-[208px] -translate-x-1/2 rounded-xl border border-border-glass p-1.5 shadow-floating"
+          className="glass-surface-strong animate-menu-rise quiet-scroll absolute bottom-[calc(100%+12px)] left-1/2 z-50 max-h-[min(72vh,460px)] w-[208px] -translate-x-1/2 overflow-y-auto rounded-xl border border-border-glass p-1.5 shadow-floating"
         >
           {ZOOM_PRESETS.map((preset) => {
             const active = fitMode === "custom" && Math.abs(zoom - preset) < 0.005;
@@ -115,6 +119,23 @@ export const ZoomMenu = memo(function ZoomMenu({
             active={fitMode === "custom" && Math.abs(zoom - 1.0) < 0.005}
             onClick={() => {
               onSelectPreset(1.0);
+              setMenuOpen(false);
+            }}
+          />
+          <div className="my-1.5 h-px bg-border-subtle" />
+          <MenuItem
+            label="Single Page"
+            active={viewLayout === "single"}
+            onClick={() => {
+              onSelectViewLayout("single");
+              setMenuOpen(false);
+            }}
+          />
+          <MenuItem
+            label="Two-Page Spread"
+            active={viewLayout === "two-page"}
+            onClick={() => {
+              onSelectViewLayout("two-page");
               setMenuOpen(false);
             }}
           />

@@ -81,6 +81,48 @@ export function pdfRectToOverlayStyle(bbox: PdfRect, page: PageInfo): OverlayPer
   };
 }
 
+/**
+ * Maps normalized display coordinates `(u, v)` (top-left origin, post-`/Rotate`)
+ * back to PDF points (bottom-left origin, accounting for the unrotated crop box).
+ * Mirrors `PageGeometry::display_normalized_to_pdf` in `void-pdf-core`.
+ */
+export function displayNormalizedToPdf(
+  u: number,
+  v: number,
+  page: PageInfo,
+): { x: number; y: number } {
+  const rotation = normalizeRotation(page.rotation);
+  const swaps = rotation === 90 || rotation === 270;
+  const unrotatedW = Math.max(1e-3, swaps ? page.heightPt : page.widthPt);
+  const unrotatedH = Math.max(1e-3, swaps ? page.widthPt : page.heightPt);
+  const cropLeft = page.cropLeftPt ?? 0;
+  const cropBottom = page.cropBottomPt ?? 0;
+  let a: number;
+  let b: number;
+  switch (rotation) {
+    case 0:
+      a = u;
+      b = 1 - v;
+      break;
+    case 90:
+      a = v;
+      b = u;
+      break;
+    case 180:
+      a = 1 - u;
+      b = v;
+      break;
+    case 270:
+      a = 1 - v;
+      b = 1 - u;
+      break;
+  }
+  return {
+    x: cropLeft + a * unrotatedW,
+    y: cropBottom + b * unrotatedH,
+  };
+}
+
 export function isUnsupportedEditability(
   editability: Editability,
 ): editability is { Unsupported: { reason: string } } {

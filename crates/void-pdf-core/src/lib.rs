@@ -3,6 +3,7 @@
 //! Contains no Tauri, WebView, or GUI dependencies.
 
 pub mod error;
+pub mod ocr;
 pub mod pdf_ops;
 pub mod pdfium;
 pub mod renderer;

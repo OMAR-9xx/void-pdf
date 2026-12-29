@@ -183,6 +183,12 @@ pub struct TextSpan {
     pub bbox: PdfRect,
     pub font: FontInfo,
     pub editability: Editability,
+    /// True when this span comes from Void PDF's invisible `/VoidOcr` layer.
+    #[serde(default)]
+    pub is_ocr: bool,
+    /// Additional content-stream operator indices merged into this span (same stream as `id`).
+    #[serde(default)]
+    pub extra_stream_ops: Vec<usize>,
 }
 
 /// Extracted text spans for one page in deterministic reading order.
@@ -191,6 +197,56 @@ pub struct TextSpan {
 pub struct PageTextMap {
     pub page_index: usize,
     pub spans: Vec<TextSpan>,
+}
+
+/// Optional visual styling override applied while mutating a text span.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyleOverride {
+    /// Standard-14 font family: `"Helvetica"`, `"Times-Roman"`, or `"Courier"`.
+    pub font_family: Option<String>,
+    /// Font size in PDF points (`4.0..=200.0`).
+    pub font_size: Option<f32>,
+    /// Non-stroking RGB fill color, each channel in `0.0..=1.0`.
+    pub color_rgb: Option<[f32; 3]>,
+    /// When set, selects the bold Standard-14 variant of the family.
+    pub bold: Option<bool>,
+    /// When set, selects the italic/oblique Standard-14 variant of the family.
+    pub italic: Option<bool>,
+}
+
+/// Supported ISO 32000-1 text-markup annotation subtypes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnnotationKind {
+    Highlight,
+    Underline,
+    StrikeOut,
+}
+
+impl AnnotationKind {
+    pub const fn pdf_subtype(self) -> &'static str {
+        match self {
+            Self::Highlight => "Highlight",
+            Self::Underline => "Underline",
+            Self::StrikeOut => "StrikeOut",
+        }
+    }
+}
+
+/// Existing indirect markup annotation exposed to the UI for selection and removal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageAnnotation {
+    pub annot_id: (u32, u16),
+    pub kind: AnnotationKind,
+    pub rects: Vec<PdfRect>,
+}
+
+/// One node in a document's PDF outline / bookmark tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineItem {
+    pub title: String,
+    pub page_index: Option<usize>,
+    pub children: Vec<OutlineItem>,
 }
 
 /// One native PDFium search hit (may span multiple lines via `rects`).
@@ -375,6 +431,8 @@ mod tests {
                 is_embedded: Some(false),
             },
             editability: Editability::Direct,
+            is_ocr: false,
+            extra_stream_ops: Vec::new(),
         }
     }
 

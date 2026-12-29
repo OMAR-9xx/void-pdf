@@ -1,13 +1,44 @@
-import { Trash2 } from "lucide-react";
+import { Check, Trash2, X } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import {
+  ANNOTATION_SWATCHES,
+  FONT_FAMILY_OPTIONS,
+  annotationKey,
+  resolveEditColorRgb,
+  rgbToHex,
+  unionPdfRects,
+  type EditColorId,
+  type EditTool,
+  type FontFamilyId,
+} from "../state/annotations";
+import {
+  displayNormalizedToPdf,
   fallbackReason,
   isUnsupportedEditability,
   pdfRectToOverlayStyle,
   shouldCommitSpanText,
   unsupportedReason,
 } from "../state/editOverlay";
-import type { PageInfo, PageTextMap, TextSpan, TextSpanId } from "../state/types";
+import type {
+  PageAnnotation,
+  PageInfo,
+  PageTextMap,
+  PdfRect,
+  TextSpan,
+  TextSpanId,
+  TextStyleOverride,
+} from "../state/types";
+import type { SelectionContextMenuRequest } from "./TextSelectionLayer";
+import { ColorPickerButton } from "./ColorPickerButton";
+
+const MIN_FONT_SIZE_PT = 6;
+const MAX_FONT_SIZE_PT = 144;
+
+function fontFamilyCss(family: FontFamilyId): string {
+  if (family === "Times-Roman") return '"Times New Roman", Times, serif';
+  if (family === "Courier") return '"Courier New", Courier, monospace';
+  return "Helvetica, Arial, sans-serif";
+}
 
 interface TextEditOverlayProps {
   docId: number;
@@ -15,16 +46,60 @@ interface TextEditOverlayProps {
   page: PageInfo;
   pageVersion: number;
   zoom: number;
+  editTool: EditTool;
+  editColorId: EditColorId;
+  customColorHex: string;
+  editFontFamily: FontFamilyId;
+  editFontSize: number;
+  editBold: boolean;
+  editItalic: boolean;
   pageText: PageTextMap | undefined;
+  annotations: PageAnnotation[];
   activeSpanKey: string | null;
-  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void;
+  /** Persists a newly picked custom color globally (localStorage-backed in App). */
+  onPickCustomColor: (hex: string) => void;
+  onRequestTextMap: (docId: number, pageIndex: number, version: number) => void | (() => void);
+  onRequestPageAnnotations: (docId: number, pageIndex: number, version: number) => void | (() => void);
   onSelectSpan: (spanKey: string | null) => void;
   onCommitSpan: (
     docId: number,
     pageIndex: number,
     spanId: TextSpanId,
     newText: string,
+    style?: TextStyleOverride | null,
   ) => Promise<boolean>;
+  onAddTextBox: (
+    docId: number,
+    pageIndex: number,
+    x: number,
+    y: number,
+    text: string,
+    fontFamily: string,
+    fontSize: number,
+    colorRgb: [number, number, number],
+    bold: boolean,
+    italic: boolean,
+  ) => Promise<boolean>;
+  onCommitOcrSpan: (
+    docId: number,
+    pageIndex: number,
+    span: TextSpan,
+    newText: string,
+    style: TextStyleOverride | null,
+    bgRgb: [number, number, number],
+  ) => Promise<boolean>;
+  onSamplePageBgColor: (
+    docId: number,
+    pageIndex: number,
+    rect: PdfRect,
+  ) => Promise<[number, number, number]>;
+  onChangeEditColor: (colorId: EditColorId) => void;
+  onChangeEditFontFamily: (family: FontFamilyId) => void;
+  onChangeEditFontSize: (size: number) => void;
+  onToggleEditBold: () => void;
+  onToggleEditItalic: () => void;
+  onContextMenuRequest: (request: SelectionContextMenuRequest) => void;
+  onRemoveAnnotation: (docId: number, pageIndex: number, annotation: PageAnnotation) => void;
 }
 
 export function spanKeyFor(id: TextSpanId): string {
@@ -42,17 +117,243 @@ export const TextEditOverlay = memo(function TextEditOverlay({
   page,
   pageVersion,
   zoom,
+  editTool,
+  editColorId,
+  customColorHex,
+  editFontFamily,
+  editFontSize,
+  editBold,
+  editItalic,
   pageText,
+  annotations,
   activeSpanKey,
+  onPickCustomColor,
   onRequestTextMap,
+  onRequestPageAnnotations,
   onSelectSpan,
   onCommitSpan,
+  onAddTextBox,
+  onCommitOcrSpan,
+  onSamplePageBgColor,
+  onChangeEditColor,
+  onChangeEditFontFamily,
+  onChangeEditFontSize,
+  onToggleEditBold,
+  onToggleEditItalic,
+  onContextMenuRequest,
+  onRemoveAnnotation,
 }: TextEditOverlayProps) {
-  useEffect(() => {
-    onRequestTextMap(docId, pageIndex, pageVersion);
-  }, [docId, pageIndex, pageVersion, onRequestTextMap]);
+  const [newBox, setNewBox] = useState<{ leftPct: number; topPct: number; pdfX: number; pdfY: number } | null>(null);
+  const [newBoxDraft, setNewBoxDraft] = useState("");
+  const [selectedAnnotKey, setSelectedAnnotKey] = useState<string | null>(null);
+  const newBoxInputRef = useRef<HTMLInputElement | null>(null);
 
-  if (!pageText || pageText.spans.length === 0) {
+  useEffect(
+    () => onRequestTextMap(docId, pageIndex, pageVersion),
+    [docId, pageIndex, pageVersion, onRequestTextMap],
+  );
+
+  useEffect(
+    () => onRequestPageAnnotations(docId, pageIndex, pageVersion),
+    [docId, pageIndex, pageVersion, onRequestPageAnnotations],
+  );
+
+  useEffect(() => {
+    if (selectedAnnotKey && !annotations.some((annot) => annotationKey(annot) === selectedAnnotKey)) {
+      setSelectedAnnotKey(null);
+    }
+  }, [annotations, selectedAnnotKey]);
+
+  const selectedAnnotation =
+    selectedAnnotKey === null
+      ? null
+      : (annotations.find((annot) => annotationKey(annot) === selectedAnnotKey) ?? null);
+  const selectedBounds = selectedAnnotation ? unionPdfRects(selectedAnnotation.rects) : null;
+  const selectedBoundsStyle = selectedBounds ? pdfRectToOverlayStyle(selectedBounds, page) : null;
+
+  const renderAnnotationItems = () => {
+    if (annotations.length === 0) return null;
+    return (
+      <>
+        {annotations.map((annot) =>
+          annot.rects.map((pdfRect, rectIndex) => {
+            const key = annotationKey(annot);
+            const rect = pdfRectToOverlayStyle(pdfRect, page);
+            const selected = key === selectedAnnotKey;
+            return (
+              <button
+                key={`${key}:${rectIndex}`}
+                type="button"
+                data-testid={`annotation-target-${key}`}
+                data-annot-key={key}
+                aria-label={`${annot.kind} annotation`}
+                title={`${annot.kind} annotation · Click to remove`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onSelectSpan(null);
+                  setSelectedAnnotKey(key);
+                }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onSelectSpan(null);
+                  setSelectedAnnotKey(key);
+                  onContextMenuRequest({
+                    x: event.clientX,
+                    y: event.clientY,
+                    text: "",
+                    pageIndex,
+                    rects: annot.rects,
+                    span: null,
+                    annotation: annot,
+                  });
+                }}
+                style={{
+                  left: `${rect.leftPct}%`,
+                  top: `${rect.topPct}%`,
+                  width: `${rect.widthPct}%`,
+                  height: `${rect.heightPct}%`,
+                }}
+                className={[
+                  "pointer-events-auto absolute z-20 rounded-[2px] border transition-colors duration-150",
+                  selected
+                    ? "border-accent bg-accent-soft"
+                    : "border-transparent hover:border-accent hover:bg-accent-soft",
+                ].join(" ")}
+              />
+            );
+          }),
+        )}
+        {selectedAnnotation && selectedBoundsStyle && (
+          <button
+            type="button"
+            data-testid="remove-annotation-button"
+            aria-label="Remove Annotation"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              const target = selectedAnnotation;
+              setSelectedAnnotKey(null);
+              onRemoveAnnotation(docId, pageIndex, target);
+            }}
+            style={{
+              left: `${selectedBoundsStyle.leftPct}%`,
+              top: `${selectedBoundsStyle.topPct}%`,
+              transform: "translateY(calc(-100% - 4px))",
+            }}
+            className="glass-surface-strong pointer-events-auto absolute z-30 flex h-6 items-center gap-1 whitespace-nowrap rounded-md border border-danger-border bg-danger-bg px-1.5 text-[11px] font-medium text-danger-fg shadow-menu transition-opacity duration-150 hover:opacity-90"
+          >
+            <Trash2 size={11} strokeWidth={1.6} aria-hidden="true" />
+            <span>Remove Annotation</span>
+          </button>
+        )}
+      </>
+    );
+  };
+
+  useEffect(() => {
+    if (editTool !== "addText") {
+      setNewBox(null);
+      setNewBoxDraft("");
+    }
+  }, [editTool]);
+
+  useEffect(() => {
+    if (newBox) {
+      window.requestAnimationFrame(() => newBoxInputRef.current?.focus());
+    }
+  }, [newBox]);
+
+  const commitNewBox = async () => {
+    if (!newBox) return;
+    const text = newBoxDraft.trim();
+    const target = newBox;
+    setNewBox(null);
+    setNewBoxDraft("");
+    if (!text) return;
+    const rgb = resolveEditColorRgb(editColorId, customColorHex);
+    await onAddTextBox(
+      docId,
+      pageIndex,
+      target.pdfX,
+      target.pdfY,
+      text,
+      editFontFamily,
+      editFontSize,
+      rgb,
+      editBold,
+      editItalic,
+    );
+  };
+
+  // Commit the new text box only on Enter or an outside pointerdown — never on
+  // blur, which fires whenever the user interacts with the style toolbar.
+  useEffect(() => {
+    if (!newBox) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (newBoxInputRef.current?.contains(target)) return;
+      if (target.closest("[data-edit-toolbar]")) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLSelectElement) return;
+      if (active instanceof HTMLInputElement && active.type === "color") return;
+      void commitNewBox();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  });
+
+  if (editTool === "addText") {
+    return (
+      <div
+        data-testid={`add-text-overlay-${pageIndex}`}
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) return;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          const u = Math.min(0.95, Math.max(0.02, (event.clientX - bounds.left) / Math.max(1, bounds.width)));
+          const v = Math.min(0.95, Math.max(0.02, (event.clientY - bounds.top) / Math.max(1, bounds.height)));
+          // Rotation-aware inverse mapping so rotated pages place text at the clicked location.
+          const { x: pdfX, y: pdfY } = displayNormalizedToPdf(u, v, page);
+          setNewBox({ leftPct: u * 100, topPct: v * 100, pdfX, pdfY });
+          setNewBoxDraft("");
+        }}
+        className="absolute inset-0 z-10 cursor-crosshair"
+      >
+        {renderAnnotationItems()}
+        {newBox && (
+          <input
+            ref={newBoxInputRef}
+            type="text"
+            value={newBoxDraft}
+            placeholder="Type text, press Enter"
+            aria-label="New text box"
+            onChange={(event) => setNewBoxDraft(event.target.value)}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void commitNewBox();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setNewBox(null);
+                setNewBoxDraft("");
+              }
+            }}
+            style={{
+              left: `${newBox.leftPct}%`,
+              top: `${newBox.topPct}%`,
+              fontSize: `${Math.max(11, Math.round(editFontSize * zoom * 0.85))}px`,
+            }}
+            className="absolute z-20 min-w-[140px] rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1.5 py-0.5 text-edit-span-active-fg shadow-menu outline-none"
+          />
+        )}
+      </div>
+    );
+  }
+
+  if ((!pageText || pageText.spans.length === 0) && annotations.length === 0) {
     return null;
   }
 
@@ -62,7 +363,8 @@ export const TextEditOverlay = memo(function TextEditOverlay({
       aria-label={`Editable text on page ${pageIndex + 1}`}
       className="pointer-events-none absolute inset-0 z-10"
     >
-      {pageText.spans.map((span) => {
+      {renderAnnotationItems()}
+      {pageText?.spans.map((span) => {
         const key = spanKeyFor(span.id);
         const isEditing = activeSpanKey === key;
         return (
@@ -75,8 +377,22 @@ export const TextEditOverlay = memo(function TextEditOverlay({
             span={span}
             spanKey={key}
             isEditing={isEditing}
+            editColorId={editColorId}
+            editFontFamily={editFontFamily}
+            editFontSize={editFontSize}
+            editBold={editBold}
+            editItalic={editItalic}
+            customColorHex={customColorHex}
+            onPickCustomColor={onPickCustomColor}
+            onChangeEditColor={onChangeEditColor}
+            onChangeEditFontFamily={onChangeEditFontFamily}
+            onChangeEditFontSize={onChangeEditFontSize}
+            onToggleEditBold={onToggleEditBold}
+            onToggleEditItalic={onToggleEditItalic}
             onSelectSpan={onSelectSpan}
             onCommitSpan={onCommitSpan}
+            onCommitOcrSpan={onCommitOcrSpan}
+            onSamplePageBgColor={onSamplePageBgColor}
           />
         );
       })}
@@ -92,13 +408,48 @@ interface SpanOverlayItemProps {
   span: TextSpan;
   spanKey: string;
   isEditing: boolean;
+  editColorId: EditColorId;
+  editFontFamily: FontFamilyId;
+  editFontSize: number;
+  editBold: boolean;
+  editItalic: boolean;
+  customColorHex: string;
+  onPickCustomColor: (hex: string) => void;
+  onChangeEditColor: (colorId: EditColorId) => void;
+  onChangeEditFontFamily: (family: FontFamilyId) => void;
+  onChangeEditFontSize: (size: number) => void;
+  onToggleEditBold: () => void;
+  onToggleEditItalic: () => void;
   onSelectSpan: (spanKey: string | null) => void;
   onCommitSpan: (
     docId: number,
     pageIndex: number,
     spanId: TextSpanId,
     newText: string,
+    style?: TextStyleOverride | null,
   ) => Promise<boolean>;
+  onCommitOcrSpan: (
+    docId: number,
+    pageIndex: number,
+    span: TextSpan,
+    newText: string,
+    style: TextStyleOverride | null,
+    bgRgb: [number, number, number],
+  ) => Promise<boolean>;
+  onSamplePageBgColor: (
+    docId: number,
+    pageIndex: number,
+    rect: PdfRect,
+  ) => Promise<[number, number, number]>;
+}
+
+interface SpanStyleOverrides {
+  fontFamily?: FontFamilyId;
+  fontSize?: number;
+  colorId?: EditColorId;
+  colorHex?: string;
+  bold?: boolean;
+  italic?: boolean;
 }
 
 const SpanOverlayItem = memo(function SpanOverlayItem({
@@ -109,23 +460,78 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   span,
   spanKey,
   isEditing,
+  editColorId,
+  editFontFamily,
+  editFontSize,
+  editBold,
+  editItalic,
+  customColorHex,
+  onPickCustomColor,
+  onChangeEditColor,
+  onChangeEditFontFamily,
+  onChangeEditFontSize,
+  onToggleEditBold,
+  onToggleEditItalic,
   onSelectSpan,
   onCommitSpan,
+  onCommitOcrSpan,
+  onSamplePageBgColor,
 }: SpanOverlayItemProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const editorRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const finishedRef = useRef(false);
   const [draft, setDraft] = useState(span.text);
   const [committing, setCommitting] = useState(false);
+  const [overrides, setOverrides] = useState<SpanStyleOverrides>({});
+  const [sizeDraft, setSizeDraft] = useState("");
+  const globals = {
+    editColorId,
+    editFontFamily,
+    editFontSize,
+    editBold,
+    editItalic,
+    customColorHex,
+  };
+  // Read latest globals inside the editor-open effect without re-running it on style changes.
+  const latestGlobalRef = useRef(globals);
+  latestGlobalRef.current = globals;
+  const prevGlobalRef = useRef(globals);
 
-  const unsupported = isUnsupportedEditability(span.editability);
+  // Invisible OCR spans stay read-only for regular text editing but open the
+  // Scan Patch editor (Cover & Replace), which never mutates the page image.
+  const unsupported = isUnsupportedEditability(span.editability) && !span.is_ocr;
   const fallback = fallbackReason(span.editability);
   const lockReason = unsupportedReason(span.editability);
   const rect = pdfRectToOverlayStyle(span.bbox, page);
+  const [scanBgRgb, setScanBgRgb] = useState<[number, number, number]>([1, 1, 1]);
+
+  useEffect(() => {
+    if (!isEditing || !span.is_ocr) return;
+    let cancelled = false;
+    onSamplePageBgColor(docId, pageIndex, span.bbox)
+      .then((rgb) => {
+        if (!cancelled) setScanBgRgb(rgb);
+      })
+      .catch(() => {
+        // Keep the white default when sampling fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isEditing, docId, pageIndex, span.bbox, onSamplePageBgColor]);
 
   useEffect(() => {
     if (isEditing) {
       finishedRef.current = false;
       setDraft(span.text);
+      const current = latestGlobalRef.current;
+      prevGlobalRef.current = current;
+      setOverrides({
+        bold: current.editBold ? true : undefined,
+        italic: current.editItalic ? true : undefined,
+      });
+      setSizeDraft("");
       setCommitting(false);
       window.requestAnimationFrame(() => {
         inputRef.current?.focus();
@@ -134,17 +540,135 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     }
   }, [isEditing, span.text]);
 
+  // Mirror style changes made from the floating pill into this inline editor's
+  // preview and commit payload (and vice versa: inline edits update the pill).
+  useEffect(() => {
+    const current = {
+      editColorId,
+      editFontFamily,
+      editFontSize,
+      editBold,
+      editItalic,
+      customColorHex,
+    };
+    if (!isEditing) {
+      prevGlobalRef.current = current;
+      return;
+    }
+    const prev = prevGlobalRef.current;
+    prevGlobalRef.current = current;
+    const changed: SpanStyleOverrides = {};
+    if (current.editFontFamily !== prev.editFontFamily) {
+      changed.fontFamily = current.editFontFamily;
+    }
+    if (current.editFontSize !== prev.editFontSize) {
+      changed.fontSize = current.editFontSize;
+      setSizeDraft(String(current.editFontSize));
+    }
+    if (current.editBold !== prev.editBold) changed.bold = current.editBold;
+    if (current.editItalic !== prev.editItalic) changed.italic = current.editItalic;
+    if (
+      current.editColorId !== prev.editColorId ||
+      current.customColorHex !== prev.customColorHex
+    ) {
+      changed.colorId = current.editColorId;
+      if (current.editColorId === "custom") changed.colorHex = current.customColorHex;
+    }
+    if (Object.keys(changed).length > 0) {
+      setOverrides((existing) => ({ ...existing, ...changed }));
+    }
+  }, [isEditing, editColorId, editFontFamily, editFontSize, editBold, editItalic, customColorHex]);
+
+  const handleFontChange = (value: FontFamilyId | "") => {
+    if (!value) {
+      setOverrides((o) => ({ ...o, fontFamily: undefined }));
+      return;
+    }
+    setOverrides((o) => ({ ...o, fontFamily: value }));
+    onChangeEditFontFamily(value);
+  };
+
+  const handleSizeChange = (value: string) => {
+    setSizeDraft(value);
+    const parsed = Number.parseFloat(value);
+    if (!Number.isFinite(parsed)) {
+      setOverrides((o) => ({ ...o, fontSize: undefined }));
+      return;
+    }
+    const clamped = Math.min(MAX_FONT_SIZE_PT, Math.max(MIN_FONT_SIZE_PT, Math.round(parsed)));
+    setOverrides((o) => ({ ...o, fontSize: clamped }));
+    onChangeEditFontSize(clamped);
+  };
+
+  const handleToggleBold = () => {
+    const next = !(overrides.bold ?? editBold);
+    setOverrides((o) => ({ ...o, bold: next }));
+    onToggleEditBold();
+  };
+
+  const handleToggleItalic = () => {
+    const next = !(overrides.italic ?? editItalic);
+    setOverrides((o) => ({ ...o, italic: next }));
+    onToggleEditItalic();
+  };
+
+  const handleSelectColor = (id: EditColorId) => {
+    setOverrides((o) => ({
+      ...o,
+      colorId: id,
+      colorHex: id === "custom" ? (o.colorHex ?? customColorHex) : undefined,
+    }));
+    onChangeEditColor(id);
+  };
+
+  const handleCustomColor = (hex: string) => {
+    setOverrides((o) => ({ ...o, colorId: "custom", colorHex: hex }));
+    onPickCustomColor(hex);
+    onChangeEditColor("custom");
+  };
+
+  const buildStyleOverride = (): TextStyleOverride | null => {
+    const hasFont = overrides.fontFamily !== undefined;
+    const hasSize = overrides.fontSize !== undefined;
+    const hasColor = overrides.colorId !== undefined;
+    const hasBold = overrides.bold !== undefined;
+    const hasItalic = overrides.italic !== undefined;
+    if (!hasFont && !hasSize && !hasColor && !hasBold && !hasItalic) return null;
+    return {
+      font_family: overrides.fontFamily ?? null,
+      font_size: overrides.fontSize ?? null,
+      color_rgb:
+        hasColor && overrides.colorId
+          ? resolveEditColorRgb(overrides.colorId, overrides.colorHex ?? customColorHex)
+          : null,
+      bold: hasBold ? (overrides.bold ?? null) : null,
+      italic: hasItalic ? (overrides.italic ?? null) : null,
+    };
+  };
+
+  const previewColorHex =
+    overrides.colorId !== undefined
+      ? rgbToHex(resolveEditColorRgb(overrides.colorId, overrides.colorHex ?? customColorHex))
+      : null;
+  const previewFontFamily = overrides.fontFamily;
+  const previewBold = overrides.bold ?? editBold;
+  const previewItalic = overrides.italic ?? editItalic;
+  const previewSize = overrides.fontSize ?? span.font.size_pt;
+
   const finishCommit = async (value: string) => {
     if (finishedRef.current) return;
     finishedRef.current = true;
 
-    if (!shouldCommitSpanText(span.text, value)) {
+    const style = buildStyleOverride();
+    if (!style && !shouldCommitSpanText(span.text, value)) {
       onSelectSpan(null);
       return;
     }
 
     setCommitting(true);
-    const ok = await onCommitSpan(docId, pageIndex, span.id, value);
+    const ok = span.is_ocr
+      ? await onCommitOcrSpan(docId, pageIndex, span, value, style, scanBgRgb)
+      : await onCommitSpan(docId, pageIndex, span.id, value, style);
     setCommitting(false);
     if (ok) {
       onSelectSpan(null);
@@ -164,11 +688,32 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     onSelectSpan(null);
   };
 
-  const scaledFontPx = Math.max(10, Math.round(span.font.size_pt * zoom * 0.85));
+  // Close (and commit) only when a pointer lands outside the editor, its style
+  // popover, and the floating edit toolbar — never on blur.
+  useEffect(() => {
+    if (!isEditing) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (editorRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      if (target.closest("[data-edit-toolbar]")) return;
+      const colorLabel = target.closest("label");
+      if (colorLabel?.querySelector('input[type="color"]')) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLSelectElement) return;
+      if (active instanceof HTMLInputElement && active.type === "color") return;
+      void finishCommit(draft);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  });
+
+  const scaledFontPx = Math.max(10, Math.round(previewSize * zoom * 0.85));
 
   if (isEditing) {
     return (
       <div
+        ref={editorRef}
         style={{
           left: `${rect.leftPct}%`,
           top: `${rect.topPct}%`,
@@ -186,6 +731,106 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
             Fallback font
           </span>
         )}
+        {span.is_ocr && (
+          <span
+            data-testid="ocr-scan-patch-badge"
+            className="glass-surface-strong absolute -top-6 left-0 whitespace-nowrap rounded-md border border-badge-scan-border bg-badge-scan-bg px-1.5 py-0.5 text-[10.5px] font-medium text-badge-scan-fg shadow-menu"
+          >
+            Scan Patch
+          </span>
+        )}
+        {/* Compact inline styling bar attached below active editor */}
+        <div
+          ref={popoverRef}
+          data-testid="span-style-popover"
+          onMouseDown={(event) => {
+            if (!(event.target instanceof HTMLSelectElement) && !(event.target instanceof HTMLInputElement)) {
+              event.preventDefault();
+            }
+          }}
+          className="glass-surface-strong absolute left-0 top-[calc(100%+4px)] z-30 flex h-7 items-center gap-1 rounded-md border border-border-subtle px-1.5 shadow-menu"
+        >
+          <select
+            aria-label="Span font"
+            value={overrides.fontFamily ?? ""}
+            onChange={(event) => handleFontChange(event.target.value as FontFamilyId | "")}
+            className="h-5 rounded border border-border-control bg-raised px-1 text-[10.5px] text-primary outline-none"
+          >
+            <option value="">Keep font</option>
+            {FONT_FAMILY_OPTIONS.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min={6}
+            max={144}
+            placeholder={`${Math.round(span.font.size_pt)}`}
+            aria-label="Span size"
+            value={sizeDraft}
+            onChange={(event) => handleSizeChange(event.target.value)}
+            className="h-5 w-10 rounded border border-border-control bg-raised px-1 text-center font-mono text-[10.5px] text-primary tabular-nums outline-none"
+          />
+          <button
+            type="button"
+            aria-label="Bold"
+            aria-pressed={previewBold}
+            title="Bold"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={handleToggleBold}
+            className={[
+              "h-5 w-5 rounded font-mono text-[10.5px] font-bold transition-colors duration-150",
+              previewBold ? "bg-accent-soft text-accent" : "text-secondary hover:bg-hover",
+            ].join(" ")}
+          >
+            B
+          </button>
+          <button
+            type="button"
+            aria-label="Italic"
+            aria-pressed={previewItalic}
+            title="Italic"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={handleToggleItalic}
+            className={[
+              "h-5 w-5 rounded font-serif text-[10.5px] italic transition-colors duration-150",
+              previewItalic ? "bg-accent-soft text-accent" : "text-secondary hover:bg-hover",
+            ].join(" ")}
+          >
+            I
+          </button>
+          <div className="flex items-center gap-1 pl-0.5">
+            {ANNOTATION_SWATCHES.map((sw) => (
+              <button
+                key={sw.id}
+                type="button"
+                aria-label={`Text color ${sw.label}`}
+                title={sw.label}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => handleSelectColor(sw.id)}
+                className={[
+                  "h-3 w-3 rounded-full border",
+                  sw.cssClass,
+                  overrides.colorId === sw.id ? "border-primary scale-110" : "border-border-control",
+                ].join(" ")}
+              />
+            ))}
+            {/* Native color picker for a custom span color; shares the global last-color memory. */}
+            <ColorPickerButton
+              value={customColorHex}
+              ariaLabel="Custom text color"
+              className={[
+                "relative flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full border transition-transform duration-150",
+                overrides.colorId === "custom"
+                  ? "border-primary scale-110"
+                  : "border-border-control hover:scale-110",
+              ].join(" ")}
+              onChange={handleCustomColor}
+            />
+          </div>
+        </div>
         <input
           ref={inputRef}
           type="text"
@@ -193,9 +838,6 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           disabled={committing}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
-          onBlur={() => {
-            void finishCommit(draft);
-          }}
           onKeyDown={(event) => {
             event.stopPropagation();
             if (event.key === "Enter") {
@@ -206,9 +848,45 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
               cancelEdit();
             }
           }}
-          style={{ fontSize: `${scaledFontPx}px` }}
+          style={{
+            fontSize: `${scaledFontPx}px`,
+            fontFamily: previewFontFamily ? fontFamilyCss(previewFontFamily) : undefined,
+            fontWeight: previewBold ? 700 : undefined,
+            fontStyle: previewItalic ? "italic" : undefined,
+            color: previewColorHex ?? undefined,
+          }}
           className="h-full min-w-0 flex-1 rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1 font-sans text-edit-span-active-fg outline-none shadow-menu"
         />
+        <button
+          type="button"
+          data-testid="apply-span-button"
+          disabled={committing}
+          title="Apply (Enter)"
+          aria-label="Apply text edit"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={(event) => {
+            event.stopPropagation();
+            void finishCommit(draft);
+          }}
+          className="glass-surface-strong ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border-control text-primary shadow-menu transition-colors duration-150 hover:bg-hover disabled:opacity-50"
+        >
+          <Check size={12} strokeWidth={1.8} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          data-testid="cancel-span-button"
+          disabled={committing}
+          title="Cancel (Escape)"
+          aria-label="Cancel text edit"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={(event) => {
+            event.stopPropagation();
+            cancelEdit();
+          }}
+          className="glass-surface-strong ml-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border-control text-secondary shadow-menu transition-colors duration-150 hover:bg-hover disabled:opacity-50"
+        >
+          <X size={12} strokeWidth={1.8} aria-hidden="true" />
+        </button>
         <button
           type="button"
           data-testid="delete-span-button"
@@ -235,25 +913,27 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     <button
       type="button"
       data-testid={
-        unsupported
-          ? "text-span-unsupported"
-          : fallback
-            ? "text-span-fallback"
-            : "text-span-direct"
+        span.is_ocr
+          ? "text-span-ocr"
+          : unsupported
+            ? "text-span-unsupported"
+            : fallback
+              ? "text-span-fallback"
+              : "text-span-direct"
       }
       data-span-key={spanKey}
-      aria-label={unsupported ? `Read-only text: ${span.text}` : `Edit text: ${span.text}`}
-      aria-disabled={unsupported || undefined}
+      aria-label={`Edit text: ${span.text}`}
       title={
-        unsupported
-          ? lockReason ?? "Read-only text"
-          : fallback
-            ? `${span.font.base_font} · Fallback font will be used`
-            : `${span.font.base_font} · Click to edit`
+        span.is_ocr
+          ? "Scanned text · Click to patch"
+          : unsupported
+            ? `${lockReason ?? "Unsupported text"} · Cover & Replace fallback will be used`
+            : fallback
+              ? `${span.font.base_font} · Fallback font will be used`
+              : `${span.font.base_font} · Click to edit`
       }
       onClick={(event) => {
         event.stopPropagation();
-        if (unsupported) return;
         onSelectSpan(spanKey);
       }}
       style={{
@@ -264,9 +944,7 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
       }}
       className={[
         "pointer-events-auto absolute rounded-[3px] border transition-[background-color,border-color] duration-150 focus-visible:outline-none",
-        unsupported
-          ? "cursor-not-allowed border-transparent hover:border-dashed hover:border-edit-span-readonly hover:bg-edit-span-readonly-hover"
-          : "cursor-text border-transparent hover:border-edit-span-hover-border hover:bg-edit-span-hover focus-visible:border-edit-span-active-border focus-visible:bg-edit-span-hover",
+        "cursor-text border-transparent hover:border-edit-span-hover-border hover:bg-edit-span-hover focus-visible:border-edit-span-active-border focus-visible:bg-edit-span-hover",
       ].join(" ")}
     />
   );

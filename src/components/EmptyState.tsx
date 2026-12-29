@@ -19,7 +19,7 @@ export const EmptyState = memo(function EmptyState({ onOpen }: EmptyStateProps) 
           src={appLogo}
           alt="Void PDF logo"
           draggable={false}
-          className="mb-5 h-14 w-14 rounded-2xl border border-border-subtle object-cover shadow-card"
+          className="mb-5 h-16 w-16 object-contain"
         />
 
         <h1 className="text-[28px] font-medium tracking-[-0.02em] text-primary">Void PDF</h1>

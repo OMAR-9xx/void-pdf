@@ -54,6 +54,9 @@
   --badge-fallback-bg: rgba(38, 30, 14, 0.92);
   --badge-fallback-border: rgba(245, 179, 66, 0.45);
   --badge-fallback-fg: #ffd584;
+  --badge-scan-bg: rgba(24, 38, 64, 0.92);
+  --badge-scan-border: rgba(122, 176, 255, 0.50);
+  --badge-scan-fg: #cfe1ff;
   --dirty-dot: #5291f8;
   --scrim-modal: rgba(8, 10, 14, 0.56);
   --search-match-bg: rgba(245, 194, 66, 0.28);
@@ -62,6 +65,16 @@
   --search-match-active-border: rgba(251, 191, 36, 0.92);
   --selection-bg: rgba(82, 145, 248, 0.34);
   --selection-fg: #f0f2f5;
+  --swatch-yellow: #facc15;
+  --swatch-amber: #f59e0b;
+  --swatch-green: #4ade80;
+  --swatch-blue: #60a5fa;
+  --swatch-lavender: #a78bfa;
+  --swatch-pink: #f472b6;
+  --swatch-coral: #fb7185;
+  --swatch-slate: #64748b;
+  --swatch-neutral: #1f2937;
+  --swatch-white: #f8fafc;
 
   --shadow-paper:
     0 24px 48px -12px rgba(0, 0, 0, 0.56),
@@ -132,6 +145,9 @@
   --badge-fallback-bg: rgba(255, 247, 230, 0.95);
   --badge-fallback-border: rgba(180, 115, 18, 0.42);
   --badge-fallback-fg: #7c4806;
+  --badge-scan-bg: rgba(236, 243, 255, 0.95);
+  --badge-scan-border: rgba(29, 86, 194, 0.38);
+  --badge-scan-fg: #1d56c2;
   --dirty-dot: #1d56c2;
   --scrim-modal: rgba(15, 23, 42, 0.28);
   --search-match-bg: rgba(234, 179, 8, 0.26);
@@ -140,6 +156,16 @@
   --search-match-active-border: rgba(180, 83, 9, 0.85);
   --selection-bg: rgba(29, 86, 194, 0.24);
   --selection-fg: #14171f;
+  --swatch-yellow: #eab308;
+  --swatch-amber: #d97706;
+  --swatch-green: #22c55e;
+  --swatch-blue: #3b82f6;
+  --swatch-lavender: #8b5cf6;
+  --swatch-pink: #ec4899;
+  --swatch-coral: #f43f5e;
+  --swatch-slate: #475569;
+  --swatch-neutral: #111827;
+  --swatch-white: #ffffff;
 
   --shadow-paper:
     0 20px 44px -14px rgba(15, 23, 42, 0.20),
@@ -211,6 +237,9 @@
   --badge-fallback-bg: #0a0a0a;
   --badge-fallback-border: #ffd24d;
   --badge-fallback-fg: #ffd24d;
+  --badge-scan-bg: #0a0a0a;
+  --badge-scan-border: #7ab0ff;
+  --badge-scan-fg: #cfe1ff;
   --dirty-dot: #7ab0ff;
   --scrim-modal: rgba(0, 0, 0, 0.82);
   --search-match-bg: rgba(255, 210, 77, 0.32);
@@ -219,6 +248,16 @@
   --search-match-active-border: #ffffff;
   --selection-bg: rgba(122, 176, 255, 0.62);
   --selection-fg: #000000;
+  --swatch-yellow: #fde047;
+  --swatch-amber: #fbbf24;
+  --swatch-green: #4ade80;
+  --swatch-blue: #7ab0ff;
+  --swatch-lavender: #c4b5fd;
+  --swatch-pink: #f9a8d4;
+  --swatch-coral: #fda4af;
+  --swatch-slate: #94a3b8;
+  --swatch-neutral: #ffffff;
+  --swatch-white: #ffffff;
 
   --shadow-paper: 0 0 0 1px #ffffff;
   --shadow-floating: 0 0 0 1px #ffffff;
@@ -277,6 +316,9 @@
   --color-badge-fallback-bg: var(--badge-fallback-bg);
   --color-badge-fallback-border: var(--badge-fallback-border);
   --color-badge-fallback-fg: var(--badge-fallback-fg);
+  --color-badge-scan-bg: var(--badge-scan-bg);
+  --color-badge-scan-border: var(--badge-scan-border);
+  --color-badge-scan-fg: var(--badge-scan-fg);
   --color-dirty-dot: var(--dirty-dot);
   --color-scrim-modal: var(--scrim-modal);
   --color-search-match-bg: var(--search-match-bg);
@@ -285,6 +327,16 @@
   --color-search-match-active-border: var(--search-match-active-border);
   --color-selection-bg: var(--selection-bg);
   --color-selection-fg: var(--selection-fg);
+  --color-swatch-yellow: var(--swatch-yellow);
+  --color-swatch-amber: var(--swatch-amber);
+  --color-swatch-green: var(--swatch-green);
+  --color-swatch-blue: var(--swatch-blue);
+  --color-swatch-lavender: var(--swatch-lavender);
+  --color-swatch-pink: var(--swatch-pink);
+  --color-swatch-coral: var(--swatch-coral);
+  --color-swatch-slate: var(--swatch-slate);
+  --color-swatch-neutral: var(--swatch-neutral);
+  --color-swatch-white: var(--swatch-white);
 
   --shadow-paper: var(--shadow-paper);
   --shadow-floating: var(--shadow-floating);
@@ -433,4 +485,56 @@ body {
 
 .no-scrollbar {
   scrollbar-width: none;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .print-hide,
+  header,
+  aside,
+  nav[aria-label="Reader controls"],
+  [role="dialog"],
+  [role="alert"],
+  [role="menu"],
+  .pdf-text-layer {
+    display: none !important;
+  }
+
+  main,
+  .print-viewport {
+    position: static !important;
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .print-page {
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .print-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  .print-page img {
+    width: 100% !important;
+    height: auto !important;
+    display: block !important;
+  }
 }

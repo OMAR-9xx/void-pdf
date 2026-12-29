@@ -5,13 +5,18 @@ pub mod cache;
 pub mod coords;
 pub mod worker;
 
-pub use crate::text_edit::SearchMatch;
+pub use crate::text_edit::{
+    AnnotationKind, OutlineItem, PageAnnotation, SearchMatch, TextStyleOverride,
+};
 pub use cache::{
     BitmapCache, CacheKey, PAGE_BUFFER, PAGE_CACHE_BYTES, PAGE_CACHE_ENTRIES, RenderedPng,
     THUMBNAIL_CACHE_BYTES, THUMBNAIL_CACHE_ENTRIES, buffered_page_range,
 };
 pub use coords::{PageGeometry, Point, Rotation, ScreenRect};
-pub use worker::{DocId, DocumentMeta, EditResult, PageMeta, RenderWorker, RenderedImage};
+pub use worker::{
+    AnnotationResult, DocId, DocumentMeta, EditResult, OcrApplyResult, OcrPageRaster, PageMeta,
+    RenderWorker, RenderedImage,
+};
 
 /// Upper bound on a rendered bitmap width, keeping memory bounded at extreme zoom levels.
 pub const MAX_RENDER_WIDTH_PX: u32 = 8192;

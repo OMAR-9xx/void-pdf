@@ -5,7 +5,7 @@ import { isTauriRuntime } from "../hooks/usePdfCommands";
 import type { ThemeMode } from "../state/types";
 import { ModalShell } from "./ModalShell";
 
-const APP_VERSION = "0.1.0";
+const APP_VERSION = "1.0.0";
 const REPO_ISSUES_URL = "https://github.com/OMAR-9xx/void-pdf/issues/new";
 
 const SHORTCUT_LIST: { keys: string; label: string }[] = [
@@ -13,6 +13,7 @@ const SHORTCUT_LIST: { keys: string; label: string }[] = [
   { keys: "Ctrl+S", label: "Save" },
   { keys: "Ctrl+Shift+S", label: "Save As" },
   { keys: "Ctrl+W", label: "Close Tab" },
+  { keys: "Ctrl+P", label: "Print" },
   { keys: "Ctrl+Tab", label: "Next Tab" },
   { keys: "Ctrl+F", label: "Find" },
   { keys: "Ctrl+E", label: "Edit Mode" },
@@ -135,7 +136,7 @@ export const AboutModal = memo(function AboutModal({ onClose }: { onClose: () =>
           src={appLogo}
           alt="Void PDF logo"
           draggable={false}
-          className="mb-3 h-11 w-11 rounded-xl border border-border-subtle object-cover"
+          className="mb-3 h-14 w-14 object-contain"
         />
         <h2 id="about-modal-title" className="text-[14px] font-medium text-primary">
           Void PDF
