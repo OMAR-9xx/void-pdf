@@ -1,4 +1,6 @@
-import type { Editability, PageInfo, PdfRect } from "./types";
+import type { Editability, FontInfo, PageInfo, PdfRect } from "./types";
+import type { FontFamilyId } from "./annotations";
+import { standard14FontFamily } from "./ocr";
 
 export interface OverlayPercentRect {
   leftPct: number;
@@ -149,4 +151,180 @@ export function unsupportedReason(editability: Editability): string | null {
  */
 export function shouldCommitSpanText(originalText: string, nextText: string): boolean {
   return nextText !== originalText;
+}
+
+const SUBSET_PREFIX_RE = /^[A-Z]{6}\+/;
+
+const STANDARD_14_NAMES = new Set([
+  "helvetica",
+  "helvetica-bold",
+  "helvetica-oblique",
+  "helvetica-boldoblique",
+  "times-roman",
+  "times-bold",
+  "times-italic",
+  "times-bolditalic",
+  "courier",
+  "courier-bold",
+  "courier-oblique",
+  "courier-boldoblique",
+]);
+
+const SANS_ALIASES = [
+  "helvetica",
+  "helv",
+  "arial",
+  "liberationsans",
+  "dejavusans",
+  "inter",
+  "roboto",
+  "opensans",
+  "notosans",
+  "segoeui",
+  "calibri",
+  "verdana",
+  "tahoma",
+  "geneva",
+  "sfpro",
+  "sans",
+];
+
+const SERIF_ALIASES = [
+  "times",
+  "serif",
+  "georgia",
+  "garamond",
+  "palatino",
+  "cambria",
+  "baskerville",
+  "merriweather",
+  "bookman",
+  "charter",
+  "minion",
+  "caslon",
+  "lora",
+];
+
+const MONO_ALIASES = [
+  "courier",
+  "cour",
+  "mono",
+  "consolas",
+  "menlo",
+  "fixed",
+  "inconsolata",
+  "jetbrains",
+  "firacode",
+  "sourcecode",
+  "lucidaconsole",
+  "andale",
+];
+
+export type FontBadgeState =
+  | { kind: "mapped"; label: string; title: string }
+  | { kind: "fallback"; label: "Fallback font"; title: string };
+
+export function stripSubsetPrefix(name: string): string {
+  return SUBSET_PREFIX_RE.test(name) ? name.slice(7) : name;
+}
+
+/** Infers a Standard-14 family from `base_font` aliases, or returns `null` if unrecognized. */
+export function inferKnownFontFamily(font: Pick<FontInfo, "base_font">): FontFamilyId | null {
+  const compact = stripSubsetPrefix(font.base_font)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  if (!compact) return null;
+  if (MONO_ALIASES.some((alias) => compact.includes(alias))) return "Courier";
+  if (SERIF_ALIASES.some((alias) => compact.includes(alias))) return "Times-Roman";
+  if (SANS_ALIASES.some((alias) => compact.includes(alias))) return "Helvetica";
+  return null;
+}
+
+export function detectFontFamily(font: Pick<FontInfo, "base_font" | "family">): FontFamilyId {
+  const inferred = inferKnownFontFamily(font);
+  if (inferred) return inferred;
+  if (font.family === "Courier" || font.family === "Times-Roman" || font.family === "Helvetica") {
+    return font.family;
+  }
+  return "Helvetica";
+}
+
+export function detectFontStyle(
+  font: Pick<FontInfo, "base_font" | "is_bold" | "is_italic">,
+): { bold: boolean; italic: boolean } {
+  const stripped = stripSubsetPrefix(font.base_font);
+  const compact = stripped.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const tokens = stripped
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((t) => t.toLowerCase());
+  const nameBold =
+    ["bold", "semibold", "demibold", "demi", "heavy", "black", "extrabold", "ultrabold"].some((kw) =>
+      compact.includes(kw),
+    ) ||
+    tokens.some((t) => t === "bd" || t === "b" || t.endsWith("bd")) ||
+    stripped.endsWith("Bd") ||
+    stripped.includes("BdIt") ||
+    stripped.includes("BdObl") ||
+    stripped.endsWith("-B");
+  const nameItalic =
+    ["italic", "oblique", "slanted", "inclined"].some((kw) => compact.includes(kw)) ||
+    tokens.some((t) => t === "it" || t === "i" || t === "obl" || (t.endsWith("it") && t.length <= 4)) ||
+    stripped.endsWith("It") ||
+    stripped.endsWith("Obl") ||
+    stripped.includes("BdIt") ||
+    stripped.endsWith("-I");
+  return {
+    bold: Boolean(font.is_bold || nameBold),
+    italic: Boolean(font.is_italic || nameItalic),
+  };
+}
+
+/**
+ * Classifies the editor badge for a span requiring font fallback.
+ * Prefers `font_match_status` + `resolved_standard_font` from Rust font inspection
+ * so the UI mirrors `resolve_fallback_standard_font` without guessing.
+ */
+export function getFontBadgeState(
+  font: Pick<
+    FontInfo,
+    "base_font" | "family" | "is_bold" | "is_italic" | "resolved_standard_font" | "font_match_status"
+  >,
+  fallback: string | null,
+): FontBadgeState | null {
+  if (!fallback) return null;
+  const stripped = stripSubsetPrefix(font.base_font).trim();
+  const status =
+    font.font_match_status ??
+    (STANDARD_14_NAMES.has(stripped.toLowerCase())
+      ? "native"
+      : inferKnownFontFamily(font)
+        ? "mapped"
+        : "fallback");
+
+  if (status === "native") {
+    return null;
+  }
+
+  const { bold, italic } = detectFontStyle(font);
+  if (status === "mapped") {
+    const inferred = inferKnownFontFamily(font) ?? detectFontFamily(font);
+    const targetVariant = font.resolved_standard_font || standard14FontFamily(inferred, bold, italic);
+    const shortFamily = targetVariant.startsWith("Times")
+      ? "Times New Roman"
+      : targetVariant.startsWith("Courier")
+        ? "Courier"
+        : "Helvetica";
+    return {
+      kind: "mapped",
+      label: `Mapped to ${shortFamily}`,
+      title: `Embedded font '${stripped}' isn't directly editable; edits use ${targetVariant}`,
+    };
+  }
+
+  return {
+    kind: "fallback",
+    label: "Fallback font",
+    title: `Unknown font '${stripped}' — edits will fall back to Helvetica (preserving detected Bold/Italic when applicable).`,
+  };
 }

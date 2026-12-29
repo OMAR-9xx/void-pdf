@@ -1431,10 +1431,24 @@ export function App() {
   );
 
   const handleEditSpanFromMenu = useCallback(
-    (span: TextSpan) => {
+    (span: TextSpan, selectedText?: string) => {
       if (!activeTab || !isSpanEditable(span)) return;
+      const key = spanKeyFor(span.id);
+      const needle = (selectedText ?? "").trim();
+      setPendingEditSelection(
+        needle
+          ? {
+              docId: activeTab.docId,
+              pageIndex: span.page_index,
+              selectedText: needle,
+              rect: span.bbox,
+              targetSpanKey: key,
+            }
+          : null,
+      );
+      setEditTool("text");
       window.getSelection()?.removeAllRanges();
-      setActiveSpanKey(spanKeyFor(span.id));
+      setActiveSpanKey(key);
       if (!activeTab.editMode) {
         dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: true });
       }

@@ -291,6 +291,11 @@ pub fn add_text_box(
             .unwrap_or_default()
     };
 
+    if !ops.is_empty() && !crate::ocr::is_single_q_wrapped(&ops) {
+        ops.insert(0, Operation::new("q", vec![]));
+        ops.push(Operation::new("Q", vec![]));
+    }
+
     ops.push(Operation::new("q", vec![]));
     ops.push(Operation::new("BT", vec![]));
     ops.push(Operation::new(

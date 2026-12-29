@@ -17,7 +17,7 @@ interface SelectionContextMenuProps {
   onCopy: (text: string) => void;
   onSearch: (text: string) => void;
   onAnnotate: (kind: AnnotationKind, colorRgb: [number, number, number], span: TextSpan | null) => void;
-  onEditSpan: (span: TextSpan) => void;
+  onEditSpan: (span: TextSpan, selectedText?: string) => void;
   onRemoveAnnotation: (annotation: PageAnnotation) => void;
   onClose: () => void;
 }
@@ -102,7 +102,7 @@ export const SelectionContextMenu = memo(function SelectionContextMenu({
     } else if (id === "search") {
       onSearch(selectedText);
     } else if (id === "edit" && editableSpan) {
-      onEditSpan(editableSpan);
+      onEditSpan(editableSpan, selectedText);
     }
   };
 

@@ -72,6 +72,8 @@ export interface PdfRect {
   top: number;
 }
 
+export type FontMatchStatus = "native" | "mapped" | "fallback";
+
 export interface FontInfo {
   resource_name: string | null;
   base_font: string;
@@ -80,6 +82,16 @@ export interface FontInfo {
   encoding: string | null;
   is_non_winansi: boolean;
   is_embedded: boolean | null;
+  /** Canonical Standard-14 family detected from `base_font` (`"Helvetica"`, `"Times-Roman"`, or `"Courier"`). */
+  family?: string;
+  /** True when bold weight is detected from font name, descriptor flags/weight, or PDFium. */
+  is_bold?: boolean;
+  /** True when italic/oblique style is detected from font name, descriptor flags/angle, PDFium, or text skew. */
+  is_italic?: boolean;
+  /** Exact Standard-14 BaseFont name resolved by Rust fallback (e.g. `"Helvetica-Bold"`). */
+  resolved_standard_font?: string | null;
+  /** Match classification produced by Rust font inspection. */
+  font_match_status?: FontMatchStatus | null;
 }
 
 export type Editability =
@@ -98,6 +110,8 @@ export interface TextSpan {
   is_ocr?: boolean;
   /** True when this span merges multiple raw PDF runs on the same baseline into one line. */
   is_merged_line?: boolean;
+  /** Non-stroking fill RGB color extracted from PDFium (each channel in `0..=1`). */
+  color_rgb?: [number, number, number] | null;
 }
 
 export interface PageTextMap {

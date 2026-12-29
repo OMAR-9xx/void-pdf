@@ -8,7 +8,9 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictio
 use crate::error::AppError;
 
 use super::extract::{multiply_matrix, number_value, parse_matrix_operands};
-use super::model::{Editability, TextSpan, TextStyleOverride};
+use super::model::{
+    Editability, TextSpan, TextStyleOverride, detect_font_family, detect_font_style_from_name,
+};
 
 /// Before/after decompressed content-stream bytes for one mutated page or Form XObject stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,7 +190,7 @@ pub fn apply_text_edit_styled(
             )?;
             resource_key.as_bytes().to_vec()
         } else if needs_fallback {
-            let (fallback_key, fallback_base_font) = select_fallback_font(&span.font.base_font);
+            let (fallback_key, fallback_base_font) = select_fallback_font(span);
             ensure_font_on_target(
                 doc,
                 page_index,
@@ -201,7 +203,7 @@ pub fn apply_text_edit_styled(
         } else if let Some(ref name) = orig_name {
             name.clone()
         } else {
-            let (fallback_key, fallback_base_font) = select_fallback_font(&span.font.base_font);
+            let (fallback_key, fallback_base_font) = select_fallback_font(span);
             ensure_font_on_target(
                 doc,
                 page_index,
@@ -353,6 +355,20 @@ fn mutate_text_operation(op: &mut Operation, encoded: Vec<u8>) -> Result<(), App
     }
 }
 
+fn span_detected_family(span: &TextSpan) -> &'static str {
+    match span.font.family.as_str() {
+        "Courier" => "Courier",
+        "Times-Roman" => "Times-Roman",
+        "Helvetica" => "Helvetica",
+        _ => detect_font_family(&span.font.base_font),
+    }
+}
+
+fn span_detected_style(span: &TextSpan) -> (bool, bool) {
+    let (name_bold, name_italic) = detect_font_style_from_name(&span.font.base_font);
+    (span.font.is_bold || name_bold, span.font.is_italic || name_italic)
+}
+
 /// Resolves the requested Standard-14 face override for `span` (shared by direct
 /// mutation and Cover & Replace fallback).
 pub(crate) fn resolve_style_font(
@@ -368,11 +384,12 @@ pub(crate) fn resolve_style_font(
     }
     let family = requested_family
         .map(str::to_string)
-        .unwrap_or_else(|| base_font_family(&span.font.base_font).to_string());
+        .unwrap_or_else(|| span_detected_family(span).to_string());
     let (family_bold, family_italic) = requested_family
-        .map(font_style_flags)
+        .map(detect_font_style_from_name)
         .unwrap_or((false, false));
-    let (span_bold, span_italic) = font_style_flags(&span.font.base_font);
+    let (span_bold, span_italic) = span_detected_style(span);
+    // Explicit Some(false) must ALWAYS override bold/italic back to Regular/Normal.
     let bold = s.bold.unwrap_or(if requested_family.is_some() {
         family_bold
     } else {
@@ -395,8 +412,8 @@ pub(crate) fn resolve_fallback_standard_font(
     if let Some(resolved) = resolve_style_font(span, style)? {
         return Ok(resolved);
     }
-    let family = base_font_family(&span.font.base_font);
-    let (bold, italic) = font_style_flags(&span.font.base_font);
+    let family = span_detected_family(span);
+    let (bold, italic) = span_detected_style(span);
     resolve_standard_font(family, bold, italic)
 }
 
@@ -418,35 +435,6 @@ pub(crate) fn validate_font_family(family: &str) -> Result<(&'static str, &'stat
             "unsupported font family `{other}` (expected Helvetica, Times-Roman, or Courier)"
         ))),
     }
-}
-
-fn base_font_family(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("courier")
-        || lower.contains("mono")
-        || lower.contains("consolas")
-        || lower.contains("menlo")
-        || lower.contains("fixed")
-    {
-        "Courier"
-    } else if lower.contains("times")
-        || lower.contains("serif")
-        || lower.contains("georgia")
-        || lower.contains("garamond")
-        || lower.contains("palatino")
-        || lower.contains("cambria")
-    {
-        "Times-Roman"
-    } else {
-        "Helvetica"
-    }
-}
-
-fn font_style_flags(name: &str) -> (bool, bool) {
-    let lower = name.to_ascii_lowercase();
-    let bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
-    let italic = lower.contains("italic") || lower.contains("oblique");
-    (bold, italic)
 }
 
 pub(crate) fn resolve_standard_font(
@@ -637,26 +625,10 @@ fn active_font_before_op(ops: &[Operation], target_index: usize) -> Option<(Vec<
     current
 }
 
-fn select_fallback_font(base_font: &str) -> (&'static str, &'static str) {
-    let lower = base_font.to_ascii_lowercase();
-    if lower.contains("courier")
-        || lower.contains("mono")
-        || lower.contains("consolas")
-        || lower.contains("menlo")
-        || lower.contains("fixed")
-    {
-        ("VoidFallbackCour", "Courier")
-    } else if lower.contains("times")
-        || lower.contains("serif")
-        || lower.contains("georgia")
-        || lower.contains("garamond")
-        || lower.contains("palatino")
-        || lower.contains("cambria")
-    {
-        ("VoidFallbackTimes", "Times-Roman")
-    } else {
-        ("VoidFallbackHelv", "Helvetica")
-    }
+fn select_fallback_font(span: &TextSpan) -> (&'static str, &'static str) {
+    let family = span_detected_family(span);
+    let (bold, italic) = span_detected_style(span);
+    resolve_standard_font(family, bold, italic).unwrap_or(("VoidFallbackHelv", "Helvetica"))
 }
 
 fn add_fallback_font_to_resources(
@@ -801,11 +773,17 @@ mod tests {
                 encoding: Some("WinAnsiEncoding".to_string()),
                 is_non_winansi: false,
                 is_embedded: Some(false),
+                family: detect_font_family(base_font).to_string(),
+                is_bold: detect_font_style_from_name(base_font).0,
+                is_italic: detect_font_style_from_name(base_font).1,
+                resolved_standard_font: None,
+                font_match_status: None,
             },
             editability,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
+            color_rgb: None,
         }
     }
 

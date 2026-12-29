@@ -7,17 +7,23 @@ use std::collections::{HashMap, HashSet};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdfium_render::prelude::{
-    PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageText, PdfPageTextRenderMode,
+    PdfFontWeight, PdfPage, PdfPageObjectCommon, PdfPageObjectsCommon, PdfPageText,
+    PdfPageTextRenderMode,
 };
 
 use crate::error::AppError;
 
 use super::model::{
-    Editability, FontInfo, PageTextMap, PdfRect, TextSpan, TextSpanId, is_subset_font_name,
+    Editability, FontInfo, PageTextMap, PdfRect, TextSpan, TextSpanId, classify_font_match,
+    detect_font_style_from_name, is_subset_font_name, standard_14_base_font,
 };
 
 /// Bit 3 (1-based) in PDF `/FontDescriptor` `/Flags` indicates a symbolic font.
 const FONT_FLAG_SYMBOLIC: i64 = 1 << 2;
+/// Bit 7 (1-based) in PDF `/FontDescriptor` `/Flags` indicates an italic font.
+const FONT_FLAG_ITALIC: i64 = 1 << 6;
+/// Bit 19 (1-based) in PDF `/FontDescriptor` `/Flags` indicates ForceBold.
+const FONT_FLAG_FORCE_BOLD: i64 = 1 << 18;
 
 /// Maximum lookahead window when aligning PDFium text objects to `lopdf` content-stream ops.
 const OP_MATCH_WINDOW: usize = 48;
@@ -36,6 +42,8 @@ struct LopdfFontMeta {
     encoding: Option<String>,
     is_non_winansi: bool,
     is_embedded: Option<bool>,
+    is_bold: bool,
+    is_italic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +57,7 @@ struct StreamTextOp {
     pos_x: f32,
     pos_y: f32,
     is_ocr: bool,
+    is_skewed_italic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +75,10 @@ struct PdfiumTextEntry {
     size_pt: f32,
     is_embedded: Option<bool>,
     is_symbolic: bool,
+    is_bold: bool,
+    is_italic: bool,
     render_mode: PdfPageTextRenderMode,
+    color_rgb: Option<[f32; 3]>,
 }
 
 /// Extracts all text spans from `page` into a reading-order-sorted [`PageTextMap`].
@@ -124,6 +136,18 @@ pub fn extract_page_text(
             .map(|meta| meta.is_non_winansi)
             .unwrap_or(entry.is_symbolic);
         let is_subset = is_subset_font_name(&base_font);
+        let (name_bold, name_italic) = detect_font_style_from_name(&base_font);
+        let lopdf_meta = matched_op.and_then(|op| op.font_meta.as_ref());
+        let is_bold = name_bold
+            || entry.is_bold
+            || lopdf_meta.is_some_and(|m| m.is_bold);
+        let is_italic = name_italic
+            || entry.is_italic
+            || lopdf_meta.is_some_and(|m| m.is_italic)
+            || matched_op.is_some_and(|op| op.is_skewed_italic);
+        let (detected_family, font_match_status) = classify_font_match(&base_font);
+        let resolved_standard_font = standard_14_base_font(detected_family, is_bold, is_italic);
+        let family = detected_family.to_string();
 
         let font = FontInfo {
             resource_name,
@@ -133,6 +157,11 @@ pub fn extract_page_text(
             encoding,
             is_non_winansi,
             is_embedded,
+            family,
+            is_bold,
+            is_italic,
+            resolved_standard_font: Some(resolved_standard_font.to_string()),
+            font_match_status: Some(font_match_status),
         };
 
         let editability = classify_editability(entry.render_mode, stream_op_index, &font);
@@ -152,6 +181,7 @@ pub fn extract_page_text(
             is_ocr,
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
+            color_rgb: entry.color_rgb,
         };
         push_merged_span(&mut spans, span);
     }
@@ -312,6 +342,39 @@ fn mergeable_row_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
 }
 
 /// Groups the page's characters into one entry per PDFium text object.
+fn extract_fill_rgb(text_obj: &pdfium_render::prelude::PdfPageTextObject<'_>) -> Option<[f32; 3]> {
+    let color = text_obj.fill_color().ok()?;
+    if color.alpha() == 0 {
+        return None;
+    }
+    Some([
+        f32::from(color.red()) / 255.0,
+        f32::from(color.green()) / 255.0,
+        f32::from(color.blue()) / 255.0,
+    ])
+}
+
+fn font_weight_is_bold(weight: PdfFontWeight) -> bool {
+    match weight {
+        PdfFontWeight::Weight600
+        | PdfFontWeight::Weight700Bold
+        | PdfFontWeight::Weight800
+        | PdfFontWeight::Weight900 => true,
+        PdfFontWeight::Custom(w) => w >= 600,
+        _ => false,
+    }
+}
+
+fn inspect_pdfium_font_flags(
+    font: &pdfium_render::prelude::PdfFont<'_>,
+) -> (Option<bool>, bool, bool, bool) {
+    let embedded = font.is_embedded().ok();
+    let symbolic = font.is_symbolic();
+    let bold = font.weight().ok().is_some_and(font_weight_is_bold);
+    let italic = font.is_italic() || font.italic_angle().ok().is_some_and(|a| a != 0);
+    (embedded, symbolic, bold, italic)
+}
+
 fn collect_pdfium_text_entries(
     page: &PdfPage<'_>,
     text_page: Option<&PdfPageText<'_>>,
@@ -324,7 +387,7 @@ fn collect_pdfium_text_entries(
         return;
     };
 
-    let mut font_cache: HashMap<String, (Option<bool>, bool)> = HashMap::new();
+    let mut font_cache: HashMap<String, (Option<bool>, bool, bool, bool)> = HashMap::new();
     let mut current: Option<PdfiumTextEntry> = None;
 
     for ch in text_page.chars().iter() {
@@ -367,9 +430,9 @@ fn collect_pdfium_text_entries(
         let object_index = out.len();
         let font = text_obj.font();
         let base_font = font.name();
-        let (is_embedded, is_symbolic) = *font_cache
+        let (is_embedded, is_symbolic, is_bold, is_italic) = *font_cache
             .entry(base_font.clone())
-            .or_insert_with(|| (font.is_embedded().ok(), font.is_symbolic()));
+            .or_insert_with(|| inspect_pdfium_font_flags(&font));
         current = Some(PdfiumTextEntry {
             object_index,
             text: c.to_string(),
@@ -378,7 +441,10 @@ fn collect_pdfium_text_entries(
             size_pt: text_obj.scaled_font_size().value,
             is_embedded,
             is_symbolic,
+            is_bold,
+            is_italic,
             render_mode: text_obj.render_mode(),
+            color_rgb: extract_fill_rgb(&text_obj),
         });
     }
     if let Some(entry) = current {
@@ -389,7 +455,7 @@ fn collect_pdfium_text_entries(
 fn collect_pdfium_text_objects<'a>(
     iter: impl Iterator<Item = pdfium_render::prelude::PdfPageObject<'a>>,
     next_index: &mut usize,
-    font_cache: &mut HashMap<String, (Option<bool>, bool)>,
+    font_cache: &mut HashMap<String, (Option<bool>, bool, bool, bool)>,
     out: &mut Vec<PdfiumTextEntry>,
 ) {
     for object in iter {
@@ -407,9 +473,9 @@ fn collect_pdfium_text_objects<'a>(
                 if bbox.is_finite() {
                     let font = text_obj.font();
                     let base_font = font.name();
-                    let (is_embedded, is_symbolic) = *font_cache
+                    let (is_embedded, is_symbolic, is_bold, is_italic) = *font_cache
                         .entry(base_font.clone())
-                        .or_insert_with(|| (font.is_embedded().ok(), font.is_symbolic()));
+                        .or_insert_with(|| inspect_pdfium_font_flags(&font));
                     out.push(PdfiumTextEntry {
                         object_index: *next_index,
                         text,
@@ -418,7 +484,10 @@ fn collect_pdfium_text_objects<'a>(
                         size_pt: text_obj.scaled_font_size().value,
                         is_embedded,
                         is_symbolic,
+                        is_bold,
+                        is_italic,
                         render_mode: text_obj.render_mode(),
+                        color_rgb: extract_fill_rgb(&text_obj),
                     });
                 }
             }
@@ -723,6 +792,9 @@ fn inspect_content_stream(
                     .and_then(|encoding| encoding.as_ref());
                 let raw_text_hint = extract_op_text_hint(font_encoding, &op.operator, &op.operands);
                 let (pos_x, pos_y) = apply_matrix(state.ctm, tm[4], tm[5]);
+                let eff = multiply_matrix(tm, state.ctm);
+                let is_skewed_italic =
+                    eff[3].abs() > 0.01 && (eff[2] / eff[3].abs()).abs() > 0.05;
 
                 out.push(StreamTextOp {
                     stream_obj_id,
@@ -734,6 +806,7 @@ fn inspect_content_stream(
                     pos_x,
                     pos_y,
                     is_ocr: marked_ocr_stack.iter().any(|v| *v),
+                    is_skewed_italic,
                 });
             }
             "Do" => {
@@ -880,7 +953,7 @@ fn inspect_font_dict(doc: &Document, dict: &Dictionary) -> LopdfFontMeta {
         None => (None, false),
     };
 
-    let (descriptor_embedded, descriptor_symbolic) = dict
+    let (descriptor_embedded, descriptor_symbolic, descriptor_bold, descriptor_italic) = dict
         .get(b"FontDescriptor")
         .ok()
         .and_then(|obj| match deref(doc, obj) {
@@ -890,15 +963,35 @@ fn inspect_font_dict(doc: &Document, dict: &Dictionary) -> LopdfFontMeta {
         .map(|desc| {
             let embedded =
                 desc.has(b"FontFile") || desc.has(b"FontFile2") || desc.has(b"FontFile3");
-            let symbolic = desc
+            let flags = desc
                 .get(b"Flags")
                 .ok()
                 .and_then(|obj| deref(doc, obj))
                 .and_then(|obj| obj.as_i64().ok())
-                .is_some_and(|flags| (flags & FONT_FLAG_SYMBOLIC) != 0);
-            (Some(embedded), symbolic)
+                .unwrap_or(0);
+            let symbolic = (flags & FONT_FLAG_SYMBOLIC) != 0;
+            let flag_italic = (flags & FONT_FLAG_ITALIC) != 0;
+            let flag_bold = (flags & FONT_FLAG_FORCE_BOLD) != 0;
+            let weight_bold = desc
+                .get(b"FontWeight")
+                .ok()
+                .and_then(|obj| deref(doc, obj))
+                .and_then(number_value)
+                .is_some_and(|w| w >= 600.0);
+            let angle_italic = desc
+                .get(b"ItalicAngle")
+                .ok()
+                .and_then(|obj| deref(doc, obj))
+                .and_then(number_value)
+                .is_some_and(|a| a.abs() > 0.5);
+            (
+                Some(embedded),
+                symbolic,
+                flag_bold || weight_bold,
+                flag_italic || angle_italic,
+            )
         })
-        .unwrap_or((None, false));
+        .unwrap_or((None, false, false, false));
 
     let composite_or_custom = matches!(subtype.as_deref(), Some("Type0" | "Type3"));
     let symbolic_builtin = matches!(base_font.as_deref(), Some("Symbol" | "ZapfDingbats"));
@@ -910,6 +1003,8 @@ fn inspect_font_dict(doc: &Document, dict: &Dictionary) -> LopdfFontMeta {
         encoding,
         is_non_winansi,
         is_embedded: descriptor_embedded,
+        is_bold: descriptor_bold,
+        is_italic: descriptor_italic,
     }
 }
 
@@ -1136,11 +1231,17 @@ mod tests {
                 encoding: Some("WinAnsiEncoding".to_string()),
                 is_non_winansi: false,
                 is_embedded: Some(false),
+                family: "Helvetica".to_string(),
+                is_bold: false,
+                is_italic: false,
+                resolved_standard_font: None,
+                font_match_status: None,
             },
             editability: Editability::Direct,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
+            color_rgb: None,
         }
     }
 
@@ -1174,6 +1275,11 @@ mod tests {
             encoding: Some("WinAnsiEncoding".to_string()),
             is_non_winansi: false,
             is_embedded: Some(false),
+            family: "Helvetica".to_string(),
+            is_bold: false,
+            is_italic: false,
+            resolved_standard_font: None,
+            font_match_status: None,
         };
         assert_eq!(
             classify_editability(PdfPageTextRenderMode::FilledUnstroked, Some(2), &direct),

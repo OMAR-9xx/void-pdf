@@ -155,12 +155,212 @@ pub struct FontInfo {
     pub is_non_winansi: bool,
     /// Whether the font program is embedded in the document, if reported.
     pub is_embedded: Option<bool>,
+    /// Canonical Standard-14 family detected from `base_font` (`"Helvetica"`, `"Times-Roman"`, or `"Courier"`).
+    #[serde(default)]
+    pub family: String,
+    /// True when bold weight is detected from font name, descriptor flags/weight, or PDFium.
+    #[serde(default)]
+    pub is_bold: bool,
+    /// True when italic/oblique style is detected from font name, descriptor flags/angle, PDFium, or text skew.
+    #[serde(default)]
+    pub is_italic: bool,
+    /// Exact Standard-14 BaseFont name resolved by `mutate.rs` fallback (e.g. `"Helvetica-Bold"`).
+    #[serde(default)]
+    pub resolved_standard_font: Option<String>,
+    /// Match classification produced by Rust font inspection (`native` | `mapped` | `fallback`).
+    #[serde(default)]
+    pub font_match_status: Option<FontMatchStatus>,
 }
+
+/// Classification of how a PDF font maps to a Standard-14 replacement font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontMatchStatus {
+    /// Exact Standard-14 BaseFont match (after stripping optional `ABCDEF+` subset prefix).
+    Native,
+    /// Recognized alias mapped to its matching Standard-14 family.
+    Mapped,
+    /// Unrecognized font; falls back to `Helvetica` (preserving detected Bold/Italic).
+    Fallback,
+}
+
+const STANDARD_14_NAMES: &[&str] = &[
+    "helvetica",
+    "helvetica-bold",
+    "helvetica-oblique",
+    "helvetica-boldoblique",
+    "times-roman",
+    "times-bold",
+    "times-italic",
+    "times-bolditalic",
+    "courier",
+    "courier-bold",
+    "courier-oblique",
+    "courier-boldoblique",
+];
+
+const SANS_ALIASES: &[&str] = &[
+    "helvetica",
+    "helv",
+    "arial",
+    "liberationsans",
+    "dejavusans",
+    "inter",
+    "roboto",
+    "opensans",
+    "notosans",
+    "segoeui",
+    "calibri",
+    "verdana",
+    "tahoma",
+    "geneva",
+    "sfpro",
+    "sans",
+];
+
+const SERIF_ALIASES: &[&str] = &[
+    "times",
+    "serif",
+    "georgia",
+    "garamond",
+    "palatino",
+    "cambria",
+    "baskerville",
+    "merriweather",
+    "bookman",
+    "charter",
+    "minion",
+    "caslon",
+    "lora",
+];
+
+const MONO_ALIASES: &[&str] = &[
+    "courier",
+    "cour",
+    "mono",
+    "consolas",
+    "menlo",
+    "fixed",
+    "inconsolata",
+    "jetbrains",
+    "firacode",
+    "sourcecode",
+    "lucidaconsole",
+    "andale",
+];
 
 /// Returns `true` if `name` starts with a PDF subset prefix (`ABCDEF+`).
 pub fn is_subset_font_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
+}
+
+/// Strips a leading 6-uppercase-letter PDF subset prefix (`ABCDEF+...`), if present.
+pub fn strip_subset_prefix(name: &str) -> &str {
+    if is_subset_font_name(name) {
+        &name[7..]
+    } else {
+        name
+    }
+}
+
+/// Classifies a raw or subset-prefixed PDF font name into its canonical Standard-14
+/// family and match status (`Native`, `Mapped`, or `Fallback`).
+pub fn classify_font_match(name: &str) -> (&'static str, FontMatchStatus) {
+    let stripped = strip_subset_prefix(name).trim();
+    let lower = stripped.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+
+    let family = if MONO_ALIASES.iter().any(|alias| compact.contains(alias)) {
+        Some("Courier")
+    } else if SERIF_ALIASES.iter().any(|alias| compact.contains(alias)) {
+        Some("Times-Roman")
+    } else if SANS_ALIASES.iter().any(|alias| compact.contains(alias)) {
+        Some("Helvetica")
+    } else {
+        None
+    };
+
+    if STANDARD_14_NAMES.contains(&lower.as_str()) {
+        (family.unwrap_or("Helvetica"), FontMatchStatus::Native)
+    } else if let Some(fam) = family {
+        (fam, FontMatchStatus::Mapped)
+    } else {
+        ("Helvetica", FontMatchStatus::Fallback)
+    }
+}
+
+/// Maps a canonical Standard-14 family + bold/italic flags to the exact PDF BaseFont name.
+pub fn standard_14_base_font(family: &str, bold: bool, italic: bool) -> &'static str {
+    match (family, bold, italic) {
+        ("Times-Roman", false, false) => "Times-Roman",
+        ("Times-Roman", true, false) => "Times-Bold",
+        ("Times-Roman", false, true) => "Times-Italic",
+        ("Times-Roman", true, true) => "Times-BoldItalic",
+        ("Courier", false, false) => "Courier",
+        ("Courier", true, false) => "Courier-Bold",
+        ("Courier", false, true) => "Courier-Oblique",
+        ("Courier", true, true) => "Courier-BoldOblique",
+        (_, true, false) => "Helvetica-Bold",
+        (_, false, true) => "Helvetica-Oblique",
+        (_, true, true) => "Helvetica-BoldOblique",
+        _ => "Helvetica",
+    }
+}
+
+/// Detects the canonical Standard-14 family (`"Helvetica"`, `"Times-Roman"`, or `"Courier"`)
+/// from a raw or subset-prefixed PDF font name.
+pub fn detect_font_family(name: &str) -> &'static str {
+    classify_font_match(name).0
+}
+
+/// Detects `(is_bold, is_italic)` from a raw or subset-prefixed PDF font name.
+pub fn detect_font_style_from_name(name: &str) -> (bool, bool) {
+    let stripped = strip_subset_prefix(name);
+    let lower = stripped.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let tokens: Vec<&str> = stripped
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let bold_by_compact = [
+        "bold",
+        "semibold",
+        "demibold",
+        "demi",
+        "heavy",
+        "black",
+        "extrabold",
+        "ultrabold",
+    ]
+    .iter()
+    .any(|kw| compact.contains(kw));
+    let bold_by_token = tokens.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "bd" || tl == "b" || tl.ends_with("bd")
+    });
+    let bold_by_camel = stripped.ends_with("Bd")
+        || stripped.contains("BdIt")
+        || stripped.contains("BdObl")
+        || stripped.ends_with("-B");
+
+    let italic_by_compact = ["italic", "oblique", "slanted", "inclined"]
+        .iter()
+        .any(|kw| compact.contains(kw));
+    let italic_by_token = tokens.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "it" || tl == "i" || tl == "obl" || tl.ends_with("it") && tl.len() <= 4
+    });
+    let italic_by_camel = stripped.ends_with("It")
+        || stripped.ends_with("Obl")
+        || stripped.contains("BdIt")
+        || stripped.ends_with("-I");
+
+    (
+        bold_by_compact || bold_by_token || bold_by_camel,
+        italic_by_compact || italic_by_token || italic_by_camel,
+    )
 }
 
 /// Classifies whether a span can be mutated in-place with its original font in Phase 4.2.
@@ -193,6 +393,9 @@ pub struct TextSpan {
     /// into one logical editable line (edited via Cover & Replace over the union bbox).
     #[serde(default)]
     pub is_merged_line: bool,
+    /// Non-stroking fill RGB color extracted from PDFium (each channel in `0.0..=1.0`).
+    #[serde(default)]
+    pub color_rgb: Option<[f32; 3]>,
 }
 
 /// Extracted text spans for one page in deterministic reading order.
@@ -433,11 +636,17 @@ mod tests {
                 encoding: Some("WinAnsiEncoding".to_string()),
                 is_non_winansi: false,
                 is_embedded: Some(false),
+                family: "Helvetica".to_string(),
+                is_bold: false,
+                is_italic: false,
+                resolved_standard_font: Some("Helvetica".to_string()),
+                font_match_status: Some(FontMatchStatus::Native),
             },
             editability: Editability::Direct,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
+            color_rgb: None,
         }
     }
 
@@ -535,6 +744,38 @@ mod tests {
         assert!(!is_subset_font_name("abcdeF+Inter"));
         assert!(!is_subset_font_name("ABCDE+Inter"));
         assert!(!is_subset_font_name("ABCDEF+"));
+    }
+
+    #[test]
+    fn classifies_native_mapped_and_fallback_fonts() {
+        assert_eq!(
+            classify_font_match("ABCDEF+Helvetica-Bold"),
+            ("Helvetica", FontMatchStatus::Native)
+        );
+        assert_eq!(
+            classify_font_match("Times-BoldItalic"),
+            ("Times-Roman", FontMatchStatus::Native)
+        );
+        assert_eq!(
+            classify_font_match("ABCDEF+Inter-Bold"),
+            ("Helvetica", FontMatchStatus::Mapped)
+        );
+        assert_eq!(
+            classify_font_match("ABCDEF+Georgia-Italic"),
+            ("Times-Roman", FontMatchStatus::Mapped)
+        );
+        assert_eq!(
+            classify_font_match("ABCDEF+Consolas"),
+            ("Courier", FontMatchStatus::Mapped)
+        );
+        assert_eq!(
+            classify_font_match("ABCDEF+MysteryGlyphs"),
+            ("Helvetica", FontMatchStatus::Fallback)
+        );
+        assert_eq!(
+            standard_14_base_font("Helvetica", true, true),
+            "Helvetica-BoldOblique"
+        );
     }
 
     #[test]

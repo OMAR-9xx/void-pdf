@@ -12,8 +12,11 @@ import {
   type FontFamilyId,
 } from "../state/annotations";
 import {
+  detectFontFamily,
+  detectFontStyle,
   displayNormalizedToPdf,
   fallbackReason,
+  getFontBadgeState,
   isUnsupportedEditability,
   pdfRectToOverlayStyle,
   shouldCommitSpanText,
@@ -45,6 +48,7 @@ export interface PendingEditSelection {
   pageIndex: number;
   selectedText: string;
   rect: PdfRect | null;
+  targetSpanKey?: string;
 }
 
 interface TextEditOverlayProps {
@@ -203,11 +207,16 @@ export const TextEditOverlay = memo(function TextEditOverlay({
     ) {
       return;
     }
-    const matched = findBestSpanForSelection(
-      pageText.spans,
-      pendingEditSelection.selectedText,
-      pendingEditSelection.rect,
-    );
+    const targetSpan = pendingEditSelection.targetSpanKey
+      ? pageText.spans.find((s) => spanKeyFor(s.id) === pendingEditSelection.targetSpanKey)
+      : undefined;
+    const matched = targetSpan
+      ? findBestSpanForSelection([targetSpan], pendingEditSelection.selectedText, pendingEditSelection.rect)
+      : findBestSpanForSelection(
+          pageText.spans,
+          pendingEditSelection.selectedText,
+          pendingEditSelection.rect,
+        );
     onConsumePendingEditSelection?.();
     if (!matched) return;
     const key = spanKeyFor(matched.span.id);
@@ -421,9 +430,12 @@ export const TextEditOverlay = memo(function TextEditOverlay({
               left: `${newBox.leftPct}%`,
               top: `${newBox.topPct}%`,
               fontSize: `${Math.max(11, Math.round(editFontSize * zoom * 0.85))}px`,
+              color: rgbToHex(resolveEditColorRgb(editColorId, customColorHex)),
+              backgroundColor: "#ffffff",
+              caretColor: "#111111",
               userSelect: "text",
             }}
-            className="absolute z-20 min-w-[140px] cursor-text select-text rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1.5 py-0.5 text-edit-span-active-fg shadow-menu outline-none"
+            className="pdf-edit-input absolute z-20 min-w-[140px] cursor-text select-text rounded-[3px] border border-edit-span-active-border px-1.5 py-0.5 shadow-menu outline-none"
           />
         )}
       </div>
@@ -444,6 +456,21 @@ export const TextEditOverlay = memo(function TextEditOverlay({
       {pageText?.spans.map((span) => {
         const key = spanKeyFor(span.id);
         const isEditing = activeSpanKey === key;
+        let syncRange: { start: number; end: number } | null = null;
+        if (
+          isEditing &&
+          pendingEditSelection &&
+          pendingEditSelection.docId === docId &&
+          pendingEditSelection.pageIndex === pageIndex &&
+          (!pendingEditSelection.targetSpanKey || pendingEditSelection.targetSpanKey === key)
+        ) {
+          const hit = findBestSpanForSelection(
+            [span],
+            pendingEditSelection.selectedText,
+            pendingEditSelection.rect,
+          );
+          if (hit) syncRange = { start: hit.start, end: hit.end };
+        }
         return (
           <SpanOverlayItem
             key={key}
@@ -455,9 +482,10 @@ export const TextEditOverlay = memo(function TextEditOverlay({
             spanKey={key}
             isEditing={isEditing}
             initialSelectionRange={
-              isEditing && handoffRange?.spanKey === key
+              syncRange ??
+              (isEditing && handoffRange?.spanKey === key
                 ? { start: handoffRange.start, end: handoffRange.end }
-                : null
+                : null)
             }
             editColorId={editColorId}
             editFontFamily={editFontFamily}
@@ -591,6 +619,7 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   // Scan Patch editor (Cover & Replace), which never mutates the page image.
   const unsupported = isUnsupportedEditability(span.editability) && !span.is_ocr;
   const fallback = fallbackReason(span.editability);
+  const fontBadge = getFontBadgeState(span.font, fallback);
   const lockReason = unsupportedReason(span.editability);
   const rect = pdfRectToOverlayStyle(span.bbox, page);
   const [scanBgRgb, setScanBgRgb] = useState<[number, number, number]>([1, 1, 1]);
@@ -610,6 +639,11 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     };
   }, [isEditing, docId, pageIndex, span.bbox, onSamplePageBgColor]);
 
+  const spanFamily = detectFontFamily(span.font);
+  const { bold: spanBold, italic: spanItalic } = detectFontStyle(span.font);
+  const spanSizePt = Math.min(MAX_FONT_SIZE_PT, Math.max(MIN_FONT_SIZE_PT, Math.round(span.font.size_pt)));
+  const lastSelectionRef = useRef<{ start: number; end: number } | null>(null);
+
   const latestSelectionRangeRef = useRef(initialSelectionRange);
   latestSelectionRangeRef.current = initialSelectionRange;
 
@@ -617,15 +651,13 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     if (isEditing) {
       finishedRef.current = false;
       setDraft(span.text);
-      const current = latestGlobalRef.current;
-      prevGlobalRef.current = current;
-      setOverrides({
-        bold: current.editBold ? true : undefined,
-        italic: current.editItalic ? true : undefined,
-      });
-      setSizeDraft("");
+      prevGlobalRef.current = latestGlobalRef.current;
+      // Start clean so clicking a span and clicking outside never commits stale global bold/italic.
+      setOverrides({});
+      setSizeDraft(String(spanSizePt));
       setCommitting(false);
       const selRange = latestSelectionRangeRef.current;
+      lastSelectionRef.current = selRange ?? null;
       window.requestAnimationFrame(() => {
         const input = inputRef.current;
         if (!input) return;
@@ -634,12 +666,13 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           const start = Math.max(0, Math.min(input.value.length, selRange.start));
           const end = Math.max(start, Math.min(input.value.length, selRange.end));
           input.setSelectionRange(start, end);
+          lastSelectionRef.current = { start, end };
         } else {
           input.select();
         }
       });
     }
-  }, [isEditing, span.text]);
+  }, [isEditing, span.text, spanSizePt]);
 
   // Mirror style changes made from the floating pill into this inline editor's
   // preview and commit payload (and vice versa: inline edits update the pill).
@@ -680,12 +713,13 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     }
   }, [isEditing, editColorId, editFontFamily, editFontSize, editBold, editItalic, customColorHex]);
 
-  const handleFontChange = (value: FontFamilyId | "") => {
-    if (!value) {
-      setOverrides((o) => ({ ...o, fontFamily: undefined }));
-      return;
-    }
-    setOverrides((o) => ({ ...o, fontFamily: value }));
+  const handleFontChange = (value: FontFamilyId) => {
+    setOverrides((o) => ({
+      ...o,
+      fontFamily: value,
+      bold: o.bold ?? spanBold,
+      italic: o.italic ?? spanItalic,
+    }));
     onChangeEditFontFamily(value);
   };
 
@@ -702,15 +736,25 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   };
 
   const handleToggleBold = () => {
-    const next = !(overrides.bold ?? editBold);
-    setOverrides((o) => ({ ...o, bold: next }));
-    onToggleEditBold();
+    const next = !(overrides.bold ?? spanBold);
+    setOverrides((o) => ({
+      ...o,
+      fontFamily: o.fontFamily ?? spanFamily,
+      bold: next,
+      italic: o.italic ?? spanItalic,
+    }));
+    if (next !== editBold) onToggleEditBold();
   };
 
   const handleToggleItalic = () => {
-    const next = !(overrides.italic ?? editItalic);
-    setOverrides((o) => ({ ...o, italic: next }));
-    onToggleEditItalic();
+    const next = !(overrides.italic ?? spanItalic);
+    setOverrides((o) => ({
+      ...o,
+      fontFamily: o.fontFamily ?? spanFamily,
+      bold: o.bold ?? spanBold,
+      italic: next,
+    }));
+    if (next !== editItalic) onToggleEditItalic();
   };
 
   const handleSelectColor = (id: EditColorId) => {
@@ -747,13 +791,15 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     };
   };
 
+  const baseSpanColorHex =
+    span.color_rgb && span.color_rgb.length === 3 ? rgbToHex(span.color_rgb) : "#111111";
   const previewColorHex =
     overrides.colorId !== undefined
       ? rgbToHex(resolveEditColorRgb(overrides.colorId, overrides.colorHex ?? customColorHex))
-      : null;
-  const previewFontFamily = overrides.fontFamily;
-  const previewBold = overrides.bold ?? editBold;
-  const previewItalic = overrides.italic ?? editItalic;
+      : baseSpanColorHex;
+  const previewFontFamily = overrides.fontFamily ?? spanFamily;
+  const previewBold = overrides.bold ?? spanBold;
+  const previewItalic = overrides.italic ?? spanItalic;
   const previewSize = overrides.fontSize ?? span.font.size_pt;
 
   const finishCommit = async (value: string) => {
@@ -851,13 +897,19 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
         }}
         className="pointer-events-auto absolute z-20 flex items-center"
       >
-        {fallback && (
+        {fontBadge && (
           <span
-            title={fallback}
-            data-testid="fallback-font-badge"
-            className="glass-surface-strong absolute -top-6 left-0 whitespace-nowrap rounded-md border border-badge-fallback-border bg-badge-fallback-bg px-1.5 py-0.5 text-[10.5px] font-medium text-badge-fallback-fg shadow-menu"
+            title={fontBadge.title}
+            data-testid={
+              fontBadge.kind === "mapped" ? "mapped-font-badge" : "fallback-font-badge"
+            }
+            className={
+              fontBadge.kind === "mapped"
+                ? "glass-surface-strong absolute -top-6 left-0 whitespace-nowrap rounded-md border border-border-control bg-raised/90 px-1.5 py-0.5 text-[10.5px] font-normal text-secondary shadow-menu"
+                : "glass-surface-strong absolute -top-6 left-0 whitespace-nowrap rounded-md border border-badge-fallback-border bg-badge-fallback-bg px-1.5 py-0.5 text-[10.5px] font-medium text-badge-fallback-fg shadow-menu"
+            }
           >
-            Fallback font
+            {fontBadge.label}
           </span>
         )}
         {span.is_ocr && (
@@ -889,11 +941,10 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
         >
           <select
             aria-label="Span font"
-            value={overrides.fontFamily ?? ""}
-            onChange={(event) => handleFontChange(event.target.value as FontFamilyId | "")}
+            value={overrides.fontFamily ?? spanFamily}
+            onChange={(event) => handleFontChange(event.target.value as FontFamilyId)}
             className="h-5 rounded border border-border-control bg-raised px-1 text-[10.5px] text-primary outline-none"
           >
-            <option value="">Keep font</option>
             {FONT_FAMILY_OPTIONS.map((f) => (
               <option key={f.id} value={f.id}>
                 {f.label}
@@ -975,6 +1026,12 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           disabled={committing}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
+          onSelect={(event) => {
+            const el = event.currentTarget;
+            if (el.selectionStart !== null && el.selectionEnd !== null) {
+              lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+            }
+          }}
           onPointerDown={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
           onDragStart={(event) => event.preventDefault()}
@@ -993,10 +1050,12 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
             fontFamily: previewFontFamily ? fontFamilyCss(previewFontFamily) : undefined,
             fontWeight: previewBold ? 700 : undefined,
             fontStyle: previewItalic ? "italic" : undefined,
-            color: previewColorHex ?? undefined,
+            color: previewColorHex,
+            backgroundColor: "#ffffff",
+            caretColor: "#111111",
             userSelect: "text",
           }}
-          className="h-full min-w-0 flex-1 cursor-text select-text rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1 font-sans text-edit-span-active-fg outline-none shadow-menu"
+          className="pdf-edit-input h-full min-w-0 flex-1 cursor-text select-text rounded-[3px] border border-edit-span-active-border px-1 font-sans outline-none shadow-menu"
         />
         <button
           type="button"
@@ -1069,8 +1128,8 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           ? "Scanned text · Click to patch"
           : unsupported
             ? `${lockReason ?? "Unsupported text"} · Cover & Replace fallback will be used`
-            : fallback
-              ? `${span.font.base_font} · Fallback font will be used`
+            : fontBadge
+              ? fontBadge.title
               : `${span.font.base_font} · Click to edit`
       }
       onClick={(event) => {

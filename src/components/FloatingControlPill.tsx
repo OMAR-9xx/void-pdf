@@ -133,8 +133,10 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   const [engaged, setEngaged] = useState(false);
   const [receded, setReceded] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const pinnedRef = useRef(false);
+  const prevEditingSpanRef = useRef(editingSpanActive);
 
   pinnedRef.current = editingPage || menuOpen || engaged || editingSpanActive;
 
@@ -180,6 +182,23 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   }, [editingPage, currentPage]);
 
   useEffect(() => {
+    const exitedSpanEdit = prevEditingSpanRef.current && !editingSpanActive;
+    prevEditingSpanRef.current = editingSpanActive;
+    if (exitedSpanEdit) {
+      const focusInside = Boolean(containerRef.current?.contains(document.activeElement));
+      if (!focusInside) {
+        setEngaged(false);
+        pinnedRef.current = editingPage || menuOpen;
+      }
+      setReceded(false);
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+      if (!pinnedRef.current) {
+        scheduleRecede();
+      }
+      return;
+    }
     if (menuOpen || editingPage || engaged || editingSpanActive) {
       setReceded(false);
       if (idleTimerRef.current !== null) {
@@ -220,6 +239,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
 
   return (
     <div
+      ref={containerRef}
       onPointerEnter={() => setEngaged(true)}
       onPointerLeave={() => setEngaged(false)}
       onFocusCapture={() => setEngaged(true)}
@@ -230,11 +250,11 @@ export const FloatingControlPill = memo(function FloatingControlPill({
       }}
       className={[
         "ease-studio absolute bottom-4 left-1/2 z-30 flex max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5 transition-[opacity,transform] duration-300",
-        isVisible ? "translate-y-0 opacity-100" : "translate-y-1.5 opacity-25 hover:opacity-100",
+        isVisible ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-1.5 opacity-0",
       ].join(" ")}
     >
-      {/* Contextual compact edit toolbar strip */}
-      {editMode && (
+      {/* Contextual compact edit toolbar strip (hidden while inline span editor is open) */}
+      {editMode && !editingSpanActive && (
         <div
           role="toolbar"
           aria-label="Edit tools"

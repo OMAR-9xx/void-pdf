@@ -382,6 +382,12 @@ body {
   color: transparent;
 }
 
+/* PDF inline edit inputs always sit on a light paper backing, even in dark mode. */
+.pdf-edit-input::selection {
+  background-color: rgba(82, 145, 248, 0.28);
+  color: #111111;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

@@ -633,7 +633,7 @@ fn append_cover_patch(
         operations: content.operations.clone(),
     }
     .encode()?;
-    if !content_bytes.is_empty() && !q_q_balanced(&content.operations) {
+    if !content_bytes.is_empty() && !is_single_q_wrapped(&content.operations) {
         content_bytes = wrap_q_q(&content_bytes);
     }
     if !content_bytes.is_empty() && !content_bytes.ends_with(b"\n") {
@@ -876,7 +876,7 @@ fn strip_void_ocr_ops(ops: &[Operation]) -> Content {
     Content { operations: out }
 }
 
-fn is_single_q_wrapped(ops: &[Operation]) -> bool {
+pub(crate) fn is_single_q_wrapped(ops: &[Operation]) -> bool {
     let Some(first) = ops.first() else {
         return false;
     };
@@ -905,6 +905,7 @@ fn is_single_q_wrapped(ops: &[Operation]) -> bool {
     depth == 0
 }
 
+#[allow(dead_code)]
 fn q_q_balanced(ops: &[Operation]) -> bool {
     let mut depth = 0i32;
     for op in ops {

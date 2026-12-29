@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectFontFamily,
+  detectFontStyle,
   displayNormalizedToPdf,
   fallbackReason,
+  getFontBadgeState,
   isUnsupportedEditability,
   pdfRectToOverlayStyle,
   shouldCommitSpanText,
+  stripSubsetPrefix,
   unsupportedReason,
 } from "./editOverlay";
 import type { PageInfo, PdfRect } from "./types";
@@ -166,5 +170,84 @@ describe("displayNormalizedToPdf", () => {
     const p = displayNormalizedToPdf(0.25, 0.75, page);
     expect(Math.abs(p.x - 125)).toBeGreaterThan(1);
     expectClose(p.x, 200, "rotated x differs from naive mapping");
+  });
+});
+
+describe("font detection helpers", () => {
+  it("strips 6-uppercase subset prefixes and maps aliases to Standard-14 families", () => {
+    expect(stripSubsetPrefix("ABCDEF+Inter-Bold")).toBe("Inter-Bold");
+    expect(stripSubsetPrefix("Helvetica")).toBe("Helvetica");
+    expect(detectFontFamily({ base_font: "ABCDEF+Inter-Bold" })).toBe("Helvetica");
+    expect(detectFontFamily({ base_font: "ABCDEF+ArialMT" })).toBe("Helvetica");
+    expect(detectFontFamily({ base_font: "LiberationSans-Regular" })).toBe("Helvetica");
+    expect(detectFontFamily({ base_font: "TimesNewRomanPS-BoldItalicMT" })).toBe("Times-Roman");
+    expect(detectFontFamily({ base_font: "Georgia" })).toBe("Times-Roman");
+    expect(detectFontFamily({ base_font: "ABCDEF+LiberationMono-Italic" })).toBe("Courier");
+    expect(detectFontFamily({ base_font: "Consolas" })).toBe("Courier");
+  });
+
+  it("detects bold and italic from names and backend descriptor flags", () => {
+    expect(detectFontStyle({ base_font: "ABCDEF+Inter-Bold" })).toEqual({ bold: true, italic: false });
+    expect(detectFontStyle({ base_font: "Helvetica-Bd" })).toEqual({ bold: true, italic: false });
+    expect(detectFontStyle({ base_font: "Arial-SemiBold" })).toEqual({ bold: true, italic: false });
+    expect(detectFontStyle({ base_font: "Courier-Obl" })).toEqual({ bold: false, italic: true });
+    expect(detectFontStyle({ base_font: "TimesNewRomanPS-BoldItalicMT" })).toEqual({ bold: true, italic: true });
+    expect(detectFontStyle({ base_font: "CustomFace", is_bold: true, is_italic: true })).toEqual({ bold: true, italic: true });
+    expect(detectFontStyle({ base_font: "Inter-Regular" })).toEqual({ bold: false, italic: false });
+  });
+
+  it("classifies font badge states into hidden, mapped, and fallback", () => {
+    const reason = "Subsetted font may lack required glyphs";
+
+    // 1. Native Standard-14 (including subsetted prefix) -> hidden
+    expect(getFontBadgeState({ base_font: "ABCDEF+Helvetica-Bold" }, reason)).toBeNull();
+    expect(getFontBadgeState({ base_font: "Times-BoldItalic" }, reason)).toBeNull();
+    expect(getFontBadgeState({ base_font: "XYZQWE+Courier-Oblique" }, reason)).toBeNull();
+    expect(getFontBadgeState({ base_font: "ABCDEF+Inter-Bold" }, null)).toBeNull();
+
+    // 2. Mapped alias / embedded non-Standard-14 -> subtle neutral hint
+    expect(getFontBadgeState({ base_font: "ABCDEF+Inter-Bold" }, reason)).toEqual({
+      kind: "mapped",
+      label: "Mapped to Helvetica",
+      title: "Embedded font 'Inter-Bold' isn't directly editable; edits use Helvetica-Bold",
+    });
+    expect(getFontBadgeState({ base_font: "ABCDEF+Georgia-Italic" }, reason)).toEqual({
+      kind: "mapped",
+      label: "Mapped to Times New Roman",
+      title: "Embedded font 'Georgia-Italic' isn't directly editable; edits use Times-Italic",
+    });
+
+    // 3. Unrecognized font -> Fallback font warning with explicit tooltip
+    expect(getFontBadgeState({ base_font: "ABCDEF+MysteryGlyphs" }, reason)).toEqual({
+      kind: "fallback",
+      label: "Fallback font",
+      title: "Unknown font 'MysteryGlyphs' — edits will fall back to Helvetica (preserving detected Bold/Italic when applicable).",
+    });
+
+    // 4. Prefers authoritative backend font_match_status + resolved_standard_font directly
+    expect(
+      getFontBadgeState(
+        {
+          base_font: "ABCDEF+CustomSans",
+          font_match_status: "mapped",
+          resolved_standard_font: "Times-Bold",
+        },
+        reason,
+      ),
+    ).toEqual({
+      kind: "mapped",
+      label: "Mapped to Times New Roman",
+      title: "Embedded font 'CustomSans' isn't directly editable; edits use Times-Bold",
+    });
+    expect(
+      getFontBadgeState(
+        {
+          base_font: "ABCDEF+CustomFace",
+          font_match_status: "native",
+          resolved_standard_font: "Helvetica",
+        },
+        reason,
+      ),
+    ).toBeNull();
   });
 });

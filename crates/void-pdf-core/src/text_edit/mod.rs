@@ -13,8 +13,9 @@ pub use annotate::{
 pub use extract::extract_page_text;
 pub use history::{DEFAULT_MAX_HISTORY, EditHistory, HistoryAction};
 pub use model::{
-    AnnotationKind, Editability, FontInfo, OutlineItem, PageAnnotation, PageTextMap, PdfRect,
-    SearchMatch, TextSpan, TextSpanId, TextStyleOverride, merge_same_line_rects,
+    AnnotationKind, Editability, FontInfo, FontMatchStatus, OutlineItem, PageAnnotation,
+    PageTextMap, PdfRect, SearchMatch, TextSpan, TextSpanId, TextStyleOverride,
+    merge_same_line_rects,
 };
 pub use mutate::{
     PageStreamPatch, apply_text_edit, apply_text_edit_styled, encode_winansi, replace_page_content,
