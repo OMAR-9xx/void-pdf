@@ -65,12 +65,12 @@ Everyday PDF work on Windows usually forces a bad trade-off:
 
 | Area | What You Can Do |
 |---|---|
-| **Reading & Navigation** | Multi-tab workspace, smooth 60fps cursor-anchored zoom, Single & Two-Page spread view, Thumbnails & Outline/Bookmarks sidebar, clickable PDF links (external & internal), `Ctrl+G` quick page jump, Spacebar/middle-click pan, and an optional **Dark Paper** night-reading filter. |
+| **Reading & Navigation** | Multi-tab workspace, smooth 60fps cursor-anchored zoom, Single & Two-Page spread view, Thumbnails & Outline/Bookmarks sidebar, and clickable PDF links (external & internal). |
 | **Search & Selection** | Native PDFium word-level search (`Ctrl+F`) with clean merged highlights, plus Reading-Mode drag/double-click selection (`Ctrl+C`) and a frosted-glass right-click menu (**Copy**, **Search**, **Highlight**, **Underline**, **Edit This Text**). |
 | **Live Text Editing** | Edit existing PDF text directly in the content stream or insert new text boxes with all 12 Standard-14 fonts (Sans, Serif, Mono + **Bold** / *Italic*), custom point sizes (`6–144 pt`), full RGB color picker, and multi-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`). |
 | **ISO Markup Annotations** | Highlight, Underline, and Strikethrough with curated swatches or any custom RGB color—written as standards-compliant `/Annots` that render identically in Adobe, Chrome, Edge, and Preview, with click/right-click removal. |
 | **Page Organizer & Tools** | Rotate (`90°/180°/270°`), delete, and drag-and-drop reorder pages live in the sidebar; split/extract custom page ranges (`1-3, 5, 8-10`); merge multiple PDFs; export pages as high-DPI PNGs; and print chrome-free (`Ctrl+P`). |
-| **Windows Integration** | Native `.pdf` file association (double-click any PDF in Explorer to open in a single window), drag-and-drop onto the window, Recent Files list, per-file remembered scroll/zoom, and optional session restore on launch. |
+| **Windows Integration** | Native `.pdf` file association (double-click any PDF in Explorer to open directly in Void PDF), drag-and-drop onto the window, Recent Files list, per-file remembered scroll/zoom, and optional session restore on launch. |
 | **Themes** | Restraint-first macOS aesthetic with **Dark**, **Light**, and **High Contrast** modes. |
 
 ---
@@ -94,8 +94,8 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/OMAR-9xx
 
 | Installer | Best For |
 |---|---|
-| `Void PDF_1.0.0_x64-setup.exe` (~6 MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
-| `Void PDF_1.0.0_x64_en-US.msi` (~8.4 MB) | Enterprise / MSI deployment |
+| `Void PDF_1.0.0_x64-setup.exe` (~6.3MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
+| `Void PDF_1.0.0_x64_en-US.msi` (~9.3 MB) | Enterprise / MSI deployment |
 
 `pdfium.dll` is bundled inside the installer—no extra runtimes or dependencies required.
 
@@ -115,12 +115,10 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/OMAR-9xx
 | Print | `Ctrl + P` |
 | Close Active Tab | `Ctrl + W` |
 | Find in Document | `Ctrl + F` |
-| Jump to Page | `Ctrl + G` |
 | Toggle Edit Mode | `Ctrl + E` |
 | Undo / Redo | `Ctrl + Z` / `Ctrl + Y` |
 | Copy Selected Text | `Ctrl + C` |
 | Zoom In / Out / Reset | `Ctrl + +` / `Ctrl + -` / `Ctrl + 0` (or `Ctrl + Scroll`) |
-| Pan Page | Hold `Space` + Drag (or Middle-Click Drag) |
 | Open Settings | `Ctrl + ,` |
 
 </details>

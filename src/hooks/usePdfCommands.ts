@@ -14,6 +14,7 @@ import {
   demoGetOcrLanguages,
   demoGetOutline,
   demoListPageAnnotations,
+  demoOpenDocument,
   demoPageImageUrl,
   demoRedo,
   demoRemoveAnnotation,
@@ -78,6 +79,9 @@ export function pageImageUrl(
 }
 
 export async function openDocumentCommand(path: string): Promise<DocumentInfo> {
+  if (isDemoMode() && path.startsWith("demo://")) {
+    return demoOpenDocument(path);
+  }
   return invoke<DocumentInfo>("open_document", { path });
 }
 
@@ -87,6 +91,11 @@ export async function closeDocumentCommand(docId: number): Promise<void> {
 
 export async function getDocumentInfoCommand(docId: number): Promise<DocumentInfo> {
   return invoke<DocumentInfo>("get_document_info", { docId });
+}
+
+export async function getStartupPathsCommand(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("get_startup_paths");
 }
 
 export async function pickPdfFilesCommand(): Promise<string[]> {
@@ -422,6 +431,13 @@ interface DropCallbacks {
 }
 
 /** Subscribes to native Tauri file drag-and-drop events (real filesystem paths). */
+let internalDragActive = false;
+
+/** Marks an internal HTML5 drag (e.g. thumbnail reorder) so OS file-drop overlay stays hidden. */
+export function setInternalDragActive(active: boolean): void {
+  internalDragActive = active;
+}
+
 export function useFileDrop({ onHoverChange, onDropPaths }: DropCallbacks): void {
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -432,6 +448,12 @@ export function useFileDrop({ onHoverChange, onDropPaths }: DropCallbacks): void
       .onDragDropEvent((event) => {
         if (disposed) return;
         const payload = event.payload;
+        if (internalDragActive) {
+          if (payload.type === "leave" || payload.type === "drop") {
+            onHoverChange(false);
+          }
+          return;
+        }
         if (payload.type === "enter" || payload.type === "over") {
           onHoverChange(true);
         } else if (payload.type === "leave") {

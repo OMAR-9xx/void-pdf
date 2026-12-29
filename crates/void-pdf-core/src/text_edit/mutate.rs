@@ -805,6 +805,7 @@ mod tests {
             editability,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
+            is_merged_line: false,
         }
     }
 

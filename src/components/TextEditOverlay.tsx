@@ -1,5 +1,5 @@
 import { Check, Trash2, X } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ANNOTATION_SWATCHES,
   FONT_FAMILY_OPTIONS,
@@ -40,6 +40,13 @@ function fontFamilyCss(family: FontFamilyId): string {
   return "Helvetica, Arial, sans-serif";
 }
 
+export interface PendingEditSelection {
+  docId: number;
+  pageIndex: number;
+  selectedText: string;
+  rect: PdfRect | null;
+}
+
 interface TextEditOverlayProps {
   docId: number;
   pageIndex: number;
@@ -56,6 +63,8 @@ interface TextEditOverlayProps {
   pageText: PageTextMap | undefined;
   annotations: PageAnnotation[];
   activeSpanKey: string | null;
+  pendingEditSelection?: PendingEditSelection | null;
+  onConsumePendingEditSelection?: () => void;
   /** Persists a newly picked custom color globally (localStorage-backed in App). */
   onPickCustomColor: (hex: string) => void;
   onRequestTextMap: (docId: number, pageIndex: number, version: number) => void | (() => void);
@@ -102,6 +111,39 @@ interface TextEditOverlayProps {
   onRemoveAnnotation: (docId: number, pageIndex: number, annotation: PageAnnotation) => void;
 }
 
+export function findBestSpanForSelection(
+  spans: TextSpan[],
+  selectedText: string,
+  rect: PdfRect | null,
+): { span: TextSpan; start: number; end: number } | null {
+  const needle = selectedText.trim();
+  if (!needle || spans.length === 0) return null;
+  const lowerNeedle = needle.toLowerCase();
+  let best: { span: TextSpan; start: number; end: number; score: number } | null = null;
+  for (const span of spans) {
+    const exactIdx = span.text.indexOf(needle);
+    const ciIdx = exactIdx >= 0 ? exactIdx : span.text.toLowerCase().indexOf(lowerNeedle);
+    let score = 0;
+    if (exactIdx >= 0) score += 10;
+    else if (ciIdx >= 0) score += 7;
+    if (rect) {
+      const overlapW = Math.min(span.bbox.right, rect.right) - Math.max(span.bbox.left, rect.left);
+      const overlapH = Math.min(span.bbox.top, rect.top) - Math.max(span.bbox.bottom, rect.bottom);
+      if (overlapW > 0 && overlapH > 0) {
+        const area = Math.max(1e-3, (rect.right - rect.left) * (rect.top - rect.bottom));
+        score += 5 + Math.min(5, (overlapW * overlapH) / area * 5);
+      }
+    }
+    if (score === 0) continue;
+    const start = ciIdx >= 0 ? ciIdx : 0;
+    const end = ciIdx >= 0 ? Math.min(span.text.length, ciIdx + needle.length) : span.text.length;
+    if (!best || score > best.score) {
+      best = { span, start, end, score };
+    }
+  }
+  return best ? { span: best.span, start: best.start, end: best.end } : null;
+}
+
 export function spanKeyFor(id: TextSpanId): string {
   return `${id.page_index}:${id.object_index}`;
 }
@@ -127,6 +169,8 @@ export const TextEditOverlay = memo(function TextEditOverlay({
   pageText,
   annotations,
   activeSpanKey,
+  pendingEditSelection,
+  onConsumePendingEditSelection,
   onPickCustomColor,
   onRequestTextMap,
   onRequestPageAnnotations,
@@ -146,7 +190,36 @@ export const TextEditOverlay = memo(function TextEditOverlay({
   const [newBox, setNewBox] = useState<{ leftPct: number; topPct: number; pdfX: number; pdfY: number } | null>(null);
   const [newBoxDraft, setNewBoxDraft] = useState("");
   const [selectedAnnotKey, setSelectedAnnotKey] = useState<string | null>(null);
+  const [handoffRange, setHandoffRange] = useState<{ spanKey: string; start: number; end: number } | null>(null);
   const newBoxInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (
+      !pendingEditSelection ||
+      pendingEditSelection.docId !== docId ||
+      pendingEditSelection.pageIndex !== pageIndex ||
+      !pageText ||
+      pageText.spans.length === 0
+    ) {
+      return;
+    }
+    const matched = findBestSpanForSelection(
+      pageText.spans,
+      pendingEditSelection.selectedText,
+      pendingEditSelection.rect,
+    );
+    onConsumePendingEditSelection?.();
+    if (!matched) return;
+    const key = spanKeyFor(matched.span.id);
+    setHandoffRange({ spanKey: key, start: matched.start, end: matched.end });
+    onSelectSpan(key);
+  }, [pendingEditSelection, docId, pageIndex, pageText, onSelectSpan, onConsumePendingEditSelection]);
+
+  useEffect(() => {
+    if (handoffRange && activeSpanKey !== handoffRange.spanKey) {
+      setHandoffRange(null);
+    }
+  }, [activeSpanKey, handoffRange]);
 
   useEffect(
     () => onRequestTextMap(docId, pageIndex, pageVersion),
@@ -330,6 +403,9 @@ export const TextEditOverlay = memo(function TextEditOverlay({
             placeholder="Type text, press Enter"
             aria-label="New text box"
             onChange={(event) => setNewBoxDraft(event.target.value)}
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
+            onDragStart={(event) => event.preventDefault()}
             onKeyDown={(event) => {
               event.stopPropagation();
               if (event.key === "Enter") {
@@ -345,8 +421,9 @@ export const TextEditOverlay = memo(function TextEditOverlay({
               left: `${newBox.leftPct}%`,
               top: `${newBox.topPct}%`,
               fontSize: `${Math.max(11, Math.round(editFontSize * zoom * 0.85))}px`,
+              userSelect: "text",
             }}
-            className="absolute z-20 min-w-[140px] rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1.5 py-0.5 text-edit-span-active-fg shadow-menu outline-none"
+            className="absolute z-20 min-w-[140px] cursor-text select-text rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1.5 py-0.5 text-edit-span-active-fg shadow-menu outline-none"
           />
         )}
       </div>
@@ -377,6 +454,11 @@ export const TextEditOverlay = memo(function TextEditOverlay({
             span={span}
             spanKey={key}
             isEditing={isEditing}
+            initialSelectionRange={
+              isEditing && handoffRange?.spanKey === key
+                ? { start: handoffRange.start, end: handoffRange.end }
+                : null
+            }
             editColorId={editColorId}
             editFontFamily={editFontFamily}
             editFontSize={editFontSize}
@@ -408,6 +490,7 @@ interface SpanOverlayItemProps {
   span: TextSpan;
   spanKey: string;
   isEditing: boolean;
+  initialSelectionRange?: { start: number; end: number } | null;
   editColorId: EditColorId;
   editFontFamily: FontFamilyId;
   editFontSize: number;
@@ -460,6 +543,7 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   span,
   spanKey,
   isEditing,
+  initialSelectionRange,
   editColorId,
   editFontFamily,
   editFontSize,
@@ -485,6 +569,11 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   const [committing, setCommitting] = useState(false);
   const [overrides, setOverrides] = useState<SpanStyleOverrides>({});
   const [sizeDraft, setSizeDraft] = useState("");
+  const [popoverShift, setPopoverShift] = useState<{ x: number; y: number; above: boolean }>({
+    x: 0,
+    y: 0,
+    above: false,
+  });
   const globals = {
     editColorId,
     editFontFamily,
@@ -521,6 +610,9 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     };
   }, [isEditing, docId, pageIndex, span.bbox, onSamplePageBgColor]);
 
+  const latestSelectionRangeRef = useRef(initialSelectionRange);
+  latestSelectionRangeRef.current = initialSelectionRange;
+
   useEffect(() => {
     if (isEditing) {
       finishedRef.current = false;
@@ -533,9 +625,18 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
       });
       setSizeDraft("");
       setCommitting(false);
+      const selRange = latestSelectionRangeRef.current;
       window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
+        const input = inputRef.current;
+        if (!input) return;
+        input.focus();
+        if (selRange) {
+          const start = Math.max(0, Math.min(input.value.length, selRange.start));
+          const end = Math.max(start, Math.min(input.value.length, selRange.end));
+          input.setSelectionRange(start, end);
+        } else {
+          input.select();
+        }
       });
     }
   }, [isEditing, span.text]);
@@ -708,6 +809,34 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   });
 
+  useLayoutEffect(() => {
+    if (!isEditing) {
+      setPopoverShift((prev) => (prev.x === 0 && prev.y === 0 && !prev.above ? prev : { x: 0, y: 0, above: false }));
+      return;
+    }
+    const pop = popoverRef.current;
+    const editor = editorRef.current;
+    if (!pop || !editor || typeof window === "undefined") return;
+    const margin = 8;
+    const popRect = pop.getBoundingClientRect();
+    const edRect = editor.getBoundingClientRect();
+    const above = edRect.bottom + 4 + popRect.height > window.innerHeight - margin &&
+      edRect.top - 4 - popRect.height >= margin;
+    const baseLeft = edRect.left;
+    const baseTop = above ? edRect.top - 4 - popRect.height : edRect.bottom + 4;
+    const maxLeft = Math.max(margin, window.innerWidth - margin - popRect.width);
+    const maxTop = Math.max(margin, window.innerHeight - margin - popRect.height);
+    const targetLeft = Math.min(maxLeft, Math.max(margin, baseLeft));
+    const targetTop = Math.min(maxTop, Math.max(margin, baseTop));
+    const nextX = Math.round(targetLeft - baseLeft);
+    const nextY = Math.round(targetTop - baseTop);
+    setPopoverShift((prev) =>
+      prev.x === nextX && prev.y === nextY && prev.above === above
+        ? prev
+        : { x: nextX, y: nextY, above },
+    );
+  }, [isEditing, zoom, rect.leftPct, rect.topPct, rect.widthPct, rect.heightPct]);
+
   const scaledFontPx = Math.max(10, Math.round(previewSize * zoom * 0.85));
 
   if (isEditing) {
@@ -739,16 +868,24 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
             Scan Patch
           </span>
         )}
-        {/* Compact inline styling bar attached below active editor */}
+        {/* Compact inline styling bar attached below active editor (flips/clamps within viewport) */}
         <div
           ref={popoverRef}
           data-testid="span-style-popover"
+          style={{
+            transform: popoverShift.x || popoverShift.y
+              ? `translate(${popoverShift.x}px, ${popoverShift.y}px)`
+              : undefined,
+          }}
           onMouseDown={(event) => {
             if (!(event.target instanceof HTMLSelectElement) && !(event.target instanceof HTMLInputElement)) {
               event.preventDefault();
             }
           }}
-          className="glass-surface-strong absolute left-0 top-[calc(100%+4px)] z-30 flex h-7 items-center gap-1 rounded-md border border-border-subtle px-1.5 shadow-menu"
+          className={[
+            "glass-surface-strong absolute left-0 z-30 flex h-7 max-w-[calc(100vw-16px)] items-center gap-1 overflow-x-auto no-scrollbar rounded-md border border-border-subtle px-1.5 shadow-menu",
+            popoverShift.above ? "bottom-[calc(100%+4px)]" : "top-[calc(100%+4px)]",
+          ].join(" ")}
         >
           <select
             aria-label="Span font"
@@ -838,6 +975,9 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           disabled={committing}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onDragStart={(event) => event.preventDefault()}
           onKeyDown={(event) => {
             event.stopPropagation();
             if (event.key === "Enter") {
@@ -854,8 +994,9 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
             fontWeight: previewBold ? 700 : undefined,
             fontStyle: previewItalic ? "italic" : undefined,
             color: previewColorHex ?? undefined,
+            userSelect: "text",
           }}
-          className="h-full min-w-0 flex-1 rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1 font-sans text-edit-span-active-fg outline-none shadow-menu"
+          className="h-full min-w-0 flex-1 cursor-text select-text rounded-[3px] border border-edit-span-active-border bg-edit-span-active px-1 font-sans text-edit-span-active-fg outline-none shadow-menu"
         />
         <button
           type="button"

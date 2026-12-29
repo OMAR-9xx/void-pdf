@@ -4,6 +4,7 @@ import type { FitMode, ViewLayout } from "../state/types";
 import { ZOOM_PRESETS } from "../state/zoom";
 
 interface ZoomMenuProps {
+  resetKey?: number | string;
   zoom: number;
   fitMode: FitMode;
   viewLayout: ViewLayout;
@@ -14,6 +15,7 @@ interface ZoomMenuProps {
 }
 
 export const ZoomMenu = memo(function ZoomMenu({
+  resetKey,
   zoom,
   fitMode,
   viewLayout,
@@ -29,6 +31,11 @@ export const ZoomMenu = memo(function ZoomMenu({
     setOpen(next);
     onOpenChange?.(next);
   };
+
+  useEffect(() => {
+    setOpen(false);
+    onOpenChange?.(false);
+  }, [resetKey, onOpenChange]);
 
   useEffect(() => {
     if (!open) return;

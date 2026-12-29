@@ -151,11 +151,91 @@ pub fn extract_page_text(
             editability,
             is_ocr,
             extra_stream_ops: Vec::new(),
+            is_merged_line: false,
         };
         push_merged_span(&mut spans, span);
     }
 
-    Ok(PageTextMap::new(page_index, spans))
+    let sorted = PageTextMap::new(page_index, spans);
+    Ok(PageTextMap::new(page_index, group_line_spans(sorted.spans)))
+}
+
+/// Second pass after reading-order sort: groups adjacent non-OCR spans on the same
+/// baseline with compatible font sizes and normal word-spacing gaps into logical
+/// full-line editable spans while keeping multi-column layouts separated.
+pub fn group_line_spans(spans: Vec<TextSpan>) -> Vec<TextSpan> {
+    let mut out: Vec<TextSpan> = Vec::with_capacity(spans.len());
+    for next in spans {
+        let Some(prev) = out.last_mut() else {
+            out.push(next);
+            continue;
+        };
+        let Some(insert_space) = mergeable_line_gap(prev, &next) else {
+            out.push(next);
+            continue;
+        };
+        if let Some(op) = next.id.stream_op_index
+            && Some(op) != prev.id.stream_op_index
+            && !prev.extra_stream_ops.contains(&op)
+        {
+            prev.extra_stream_ops.push(op);
+        }
+        for op in next.extra_stream_ops {
+            if Some(op) != prev.id.stream_op_index && !prev.extra_stream_ops.contains(&op) {
+                prev.extra_stream_ops.push(op);
+            }
+        }
+        if insert_space {
+            prev.text.push(' ');
+        }
+        prev.text.push_str(&next.text);
+        prev.bbox = PdfRect::new(
+            prev.bbox.left.min(next.bbox.left),
+            prev.bbox.bottom.min(next.bbox.bottom),
+            prev.bbox.right.max(next.bbox.right),
+            prev.bbox.top.max(next.bbox.top),
+        );
+        // Any merged multi-span line routes through Cover & Replace over the union bbox.
+        prev.is_merged_line = true;
+        if matches!(prev.editability, Editability::Unsupported { .. })
+            && !matches!(next.editability, Editability::Unsupported { .. })
+        {
+            prev.editability = next.editability;
+        }
+    }
+    out
+}
+
+fn mergeable_line_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
+    if prev.is_ocr || next.is_ocr || prev.id.stream_obj_id != next.id.stream_obj_id {
+        return None;
+    }
+    let size = prev.font.size_pt.max(next.font.size_pt).max(1.0);
+    if (prev.font.size_pt - next.font.size_pt).abs() > 0.15 * size {
+        return None;
+    }
+    let max_h = prev.bbox.height().max(next.bbox.height()).max(size);
+    let cy_prev = (prev.bbox.bottom + prev.bbox.top) * 0.5;
+    let cy_next = (next.bbox.bottom + next.bbox.top) * 0.5;
+    let vertical_overlap =
+        prev.bbox.top.min(next.bbox.top) - prev.bbox.bottom.max(next.bbox.bottom);
+    let min_h = prev.bbox.height().min(next.bbox.height());
+    let same_line = (cy_prev - cy_next).abs() <= 0.6 * max_h
+        || (vertical_overlap > 0.0 && vertical_overlap >= 0.5 * min_h);
+    if !same_line {
+        return None;
+    }
+    let gap = next.bbox.left - prev.bbox.right;
+    if gap < -0.35 * size || gap > (1.5 * size).max(4.0) {
+        return None;
+    }
+    let boundary_has_space = prev
+        .text
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_whitespace())
+        || next.text.chars().next().is_some_and(|c| c.is_whitespace());
+    Some(gap > 0.25 * size && !boundary_has_space)
 }
 
 /// Merges `next` into the preceding span when both are adjacent same-style glyph/word
@@ -186,6 +266,7 @@ fn push_merged_span(spans: &mut Vec<TextSpan>, next: TextSpan) {
         prev.bbox.right.max(next.bbox.right),
         prev.bbox.top.max(next.bbox.top),
     );
+    prev.is_merged_line = true;
 }
 
 /// Returns `Some(insert_space)` when `next` sits immediately to the right of `prev` on
@@ -1059,6 +1140,7 @@ mod tests {
             editability: Editability::Direct,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
+            is_merged_line: false,
         }
     }
 

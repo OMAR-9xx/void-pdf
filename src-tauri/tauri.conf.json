@@ -31,9 +31,27 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "OMAR-9xx",
+    "shortDescription": "Fast, minimalist offline PDF studio for Windows",
+    "copyright": "Copyright © 2026 OMAR-9xx",
+    "licenseFile": "../LICENSE-MIT",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "resources": {
       "../vendor/pdfium/bin/pdfium.dll": "pdfium.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "installer/nsis-header.bmp",
+        "uninstallerHeaderImage": "installer/nsis-header.bmp",
+        "sidebarImage": "installer/nsis-sidebar.bmp",
+        "startMenuFolder": "Void PDF"
+      },
+      "wix": {
+        "bannerPath": "installer/wix-banner.bmp",
+        "dialogImagePath": "installer/wix-dialog.bmp"
+      }
     }
   }
 }

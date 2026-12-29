@@ -31,16 +31,29 @@ export const InlineSearchControl = memo(function InlineSearchControl({
   const [narrowExpanded, setNarrowExpanded] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const handledFocusSeqRef = useRef(0);
+  const pendingFocusRef = useRef(false);
 
   useEffect(() => {
     if (focusSeq === 0 || focusSeq === handledFocusSeqRef.current) return;
     handledFocusSeqRef.current = focusSeq;
+    pendingFocusRef.current = true;
     setNarrowExpanded(true);
     window.requestAnimationFrame(() => {
+      if (!pendingFocusRef.current) return;
       inputRef.current?.focus();
       inputRef.current?.select();
+      if (document.activeElement === inputRef.current) {
+        pendingFocusRef.current = false;
+      }
     });
   }, [focusSeq]);
+
+  useEffect(() => {
+    if (!narrowExpanded || !pendingFocusRef.current) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
+    pendingFocusRef.current = false;
+  }, [narrowExpanded]);
 
   const handleOpenNarrow = () => {
     setNarrowExpanded(true);

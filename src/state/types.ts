@@ -96,6 +96,8 @@ export interface TextSpan {
   editability: Editability;
   /** True when the span comes from an injected `/VoidOcr` invisible text layer. */
   is_ocr?: boolean;
+  /** True when this span merges multiple raw PDF runs on the same baseline into one line. */
+  is_merged_line?: boolean;
 }
 
 export interface PageTextMap {

@@ -23,11 +23,18 @@ export const MergePdfModal = memo(function MergePdfModal({
   const [paths, setPaths] = useState<string[]>(initialPaths);
   const [openAfter, setOpenAfter] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
 
   const handleAddFiles = async () => {
-    const picked = await pickPdfFilesCommand();
-    if (picked.length > 0) {
-      setPaths((prev) => [...prev, ...picked]);
+    if (busy) return;
+    try {
+      setAddError(null);
+      const picked = await pickPdfFilesCommand();
+      if (picked.length > 0) {
+        setPaths((prev) => [...prev, ...picked]);
+      }
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -61,7 +68,7 @@ export const MergePdfModal = memo(function MergePdfModal({
                   <div className="flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
-                      disabled={index === 0}
+                      disabled={busy || index === 0}
                       aria-label={`Move ${baseName(filePath)} up`}
                       onClick={() => setPaths((prev) => moveMergeItem(prev, index, -1))}
                       className="flex h-6 w-6 items-center justify-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-30"
@@ -70,7 +77,7 @@ export const MergePdfModal = memo(function MergePdfModal({
                     </button>
                     <button
                       type="button"
-                      disabled={index === paths.length - 1}
+                      disabled={busy || index === paths.length - 1}
                       aria-label={`Move ${baseName(filePath)} down`}
                       onClick={() => setPaths((prev) => moveMergeItem(prev, index, 1))}
                       className="flex h-6 w-6 items-center justify-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-30"
@@ -79,9 +86,10 @@ export const MergePdfModal = memo(function MergePdfModal({
                     </button>
                     <button
                       type="button"
+                      disabled={busy}
                       aria-label={`Remove ${baseName(filePath)}`}
                       onClick={() => setPaths((prev) => prev.filter((_, i) => i !== index))}
-                      className="flex h-6 w-6 items-center justify-center rounded text-muted hover:bg-danger-bg hover:text-danger-fg"
+                      className="flex h-6 w-6 items-center justify-center rounded text-muted hover:bg-danger-bg hover:text-danger-fg disabled:opacity-30"
                     >
                       <Trash2 size={12} strokeWidth={1.5} aria-hidden="true" />
                     </button>
@@ -91,11 +99,18 @@ export const MergePdfModal = memo(function MergePdfModal({
             </div>
           )}
 
+          {addError && (
+            <p role="alert" className="border-t border-border-subtle px-2.5 py-1.5 text-[11px] text-danger-fg">
+              {addError}
+            </p>
+          )}
+
           <div className="flex items-center justify-between border-t border-border-subtle px-2.5 py-1.5">
             <button
               type="button"
+              disabled={busy}
               onClick={() => void handleAddFiles()}
-              className="flex h-6 items-center gap-1 rounded px-2 text-[11.5px] font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary"
+              className="flex h-6 items-center gap-1 rounded px-2 text-[11.5px] font-medium text-secondary transition-colors duration-150 hover:bg-hover hover:text-primary disabled:opacity-45"
             >
               <Plus size={12.5} strokeWidth={1.7} aria-hidden="true" />
               <span>Add PDFs…</span>

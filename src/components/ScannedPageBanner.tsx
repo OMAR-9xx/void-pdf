@@ -52,6 +52,10 @@ export const ScannedPageBanner = memo(function ScannedPageBanner({
 
   const cacheKey = `${docId}:${pageIndex}:${pageVersion}`;
   useEffect(() => {
+    setInstallOpen(false);
+  }, [docId]);
+
+  useEffect(() => {
     const cached = ocrStatusCache.get(cacheKey);
     if (cached) {
       setStatus(cached);

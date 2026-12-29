@@ -748,6 +748,23 @@ async fn pick_save_pdf_path(
     Ok(Some(path.display().to_string()))
 }
 
+/// Returns `.pdf` paths passed on the command line (Explorer double-click / "Open with"),
+/// preserving spaces, `#`, `%`, and Unicode via `OsString` -> `PathBuf`.
+#[tauri::command]
+fn get_startup_paths() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .filter_map(|arg| {
+            let path = PathBuf::from(arg);
+            let is_pdf = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+            (is_pdf && path.is_file()).then(|| display_path(&path))
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn pick_pdf_files(app: AppHandle) -> Result<Vec<String>, String> {
     let picked = tauri::async_runtime::spawn_blocking(move || {
@@ -802,6 +819,7 @@ fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
         .header(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_static("*"),
@@ -895,7 +913,7 @@ pub fn run() {
                         .header(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))
                         .header(
                             header::CACHE_CONTROL,
-                            HeaderValue::from_static("public, max-age=31536000, immutable"),
+                            HeaderValue::from_static("private, max-age=300"),
                         )
                         .header(
                             header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -908,6 +926,24 @@ pub fn run() {
                                 "Failed to build PNG response",
                             )
                         }),
+                    Err(void_pdf_core::error::AppError::InvalidInput(message))
+                        if message == "render superseded" =>
+                    {
+                        Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+                            .header(
+                                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                                HeaderValue::from_static("*"),
+                            )
+                            .body(Vec::new())
+                            .unwrap_or_else(|_| {
+                                error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Failed to build superseded response",
+                                )
+                            })
+                    }
                     Err(void_pdf_core::error::AppError::InvalidInput(message)) => {
                         error_response(StatusCode::NOT_FOUND, &message)
                     }
@@ -923,6 +959,7 @@ pub fn run() {
             open_document,
             close_document,
             get_document_info,
+            get_startup_paths,
             pick_pdf_files,
             extract_page_text,
             get_ocr_languages,
@@ -998,5 +1035,15 @@ mod tests {
         );
         assert_eq!(clamped_size, PhysicalSize::new(1920, 900));
         assert_eq!(clamped_pos, PhysicalPosition::new(-1920, 40));
+    }
+
+    #[test]
+    fn error_response_disables_caching() {
+        let resp = error_response(StatusCode::NOT_FOUND, "missing");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store")),
+        );
     }
 }

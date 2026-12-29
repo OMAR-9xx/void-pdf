@@ -105,4 +105,105 @@ describe("keyboard shortcuts copy non-interference", () => {
     );
     expect(prevented).toBe(false);
   });
+
+  it("suppresses global shortcuts while focus is in input, textarea, select, or contentEditable", () => {
+    const targets = [
+      { tagName: "INPUT" },
+      { tagName: "TEXTAREA" },
+      { tagName: "SELECT" },
+      { tagName: "DIV", isContentEditable: true },
+    ] as unknown as EventTarget[];
+
+    const combos: Array<{ key: string; ctrlKey?: boolean; shiftKey?: boolean }> = [
+      { key: "o", ctrlKey: true },
+      { key: "w", ctrlKey: true },
+      { key: "s", ctrlKey: true },
+      { key: "e", ctrlKey: true },
+      { key: "f", ctrlKey: true },
+      { key: "p", ctrlKey: true },
+      { key: "z", ctrlKey: true },
+      { key: "y", ctrlKey: true },
+      { key: "Tab", ctrlKey: true },
+      { key: "F5" },
+      { key: "ArrowDown" },
+      { key: "ArrowUp" },
+      { key: "Home" },
+      { key: "End" },
+      { key: "PageDown" },
+      { key: "Escape" },
+      { key: "+" },
+      { key: "-" },
+      { key: " " },
+      { key: "Delete" },
+      { key: "Backspace" },
+    ];
+
+    for (const target of targets) {
+      let called = false;
+      const base = makeHandlers();
+      const handlers: ShortcutHandlers = {
+        ...base,
+        editMode: true,
+        onOpen: () => { called = true; },
+        onCloseTab: () => { called = true; },
+        onCycleTab: () => { called = true; },
+        onToggleEditMode: () => { called = true; },
+        onFind: () => { called = true; },
+        onPrint: () => { called = true; },
+        onSave: () => { called = true; },
+        onSaveAs: () => { called = true; },
+        onUndo: () => { called = true; },
+        onRedo: () => { called = true; },
+        onEscapeEdit: () => { called = true; },
+        onZoomIn: () => { called = true; },
+        onZoomOut: () => { called = true; },
+        onZoomReset: () => { called = true; },
+        onPrevPage: () => { called = true; },
+        onNextPage: () => { called = true; },
+        onFirstPage: () => { called = true; },
+        onLastPage: () => { called = true; },
+        onCycleTheme: () => { called = true; },
+      };
+
+      for (const combo of combos) {
+        let prevented = false;
+        const handled = handleShortcutKeyDown(
+          {
+            ctrlKey: Boolean(combo.ctrlKey),
+            metaKey: false,
+            shiftKey: Boolean(combo.shiftKey),
+            key: combo.key,
+            target,
+            preventDefault: () => {
+              prevented = true;
+            },
+          },
+          handlers,
+        );
+        expect(handled).toBe(false);
+        expect(prevented).toBe(false);
+        expect(called).toBe(false);
+      }
+
+      // Ctrl+0/+/- still preventDefault browser zoom without calling app zoom handlers.
+      let zoomPrevented = false;
+      expect(
+        handleShortcutKeyDown(
+          {
+            ctrlKey: true,
+            metaKey: false,
+            shiftKey: false,
+            key: "0",
+            target,
+            preventDefault: () => {
+              zoomPrevented = true;
+            },
+          },
+          handlers,
+        ),
+      ).toBe(true);
+      expect(zoomPrevented).toBe(true);
+      expect(called).toBe(false);
+    }
+  });
 });

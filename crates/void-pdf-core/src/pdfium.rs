@@ -76,3 +76,22 @@ pub fn locate_library() -> Result<PathBuf, AppError> {
 fn library_in(directory: &Path) -> PathBuf {
     Pdfium::pdfium_platform_library_name_at_path(directory)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_in_preserves_special_characters_in_install_path() {
+        let dir = PathBuf::from(r"C:\Users\Test User\Downloads\Exam #1 (50%)");
+        let resolved = library_in(&dir);
+        assert!(resolved.starts_with(&dir));
+        assert!(!resolved.is_file());
+    }
+
+    #[test]
+    fn locate_library_finds_bundled_pdfium_without_cwd() {
+        let found = locate_library().expect("locate_library should resolve bundled PDFium");
+        assert!(found.is_file());
+    }
+}

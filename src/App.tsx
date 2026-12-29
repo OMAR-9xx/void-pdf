@@ -11,7 +11,7 @@ import { MergePdfModal } from "./components/MergePdfModal";
 import { ScannedPageBanner } from "./components/ScannedPageBanner";
 import { SelectionContextMenu } from "./components/SelectionContextMenu";
 import { SplitPdfModal } from "./components/SplitPdfModal";
-import { spanKeyFor } from "./components/TextEditOverlay";
+import { spanKeyFor, type PendingEditSelection } from "./components/TextEditOverlay";
 import type { SelectionContextMenuRequest } from "./components/TextSelectionLayer";
 import { ThumbnailSidebar } from "./components/ThumbnailSidebar";
 import { UnifiedTopBar } from "./components/UnifiedTopBar";
@@ -31,6 +31,7 @@ import {
   exportPagePngCommand,
   extractPageTextCommand,
   getOcrLanguagesCommand,
+  getStartupPathsCommand,
   isTauriRuntime,
   listPageAnnotationsCommand,
   listenOcrProgress,
@@ -61,7 +62,7 @@ import {
   type FontFamilyId,
 } from "./state/annotations";
 import { createDemoDocument, isDemoMode } from "./state/demo";
-import { pdfRectToOverlayStyle } from "./state/editOverlay";
+import { displayNormalizedToPdf, pdfRectToOverlayStyle } from "./state/editOverlay";
 import { buildOcrCoverStyle } from "./state/ocr";
 import { copyTextToClipboard, isSpanEditable } from "./state/selection";
 import { stepSearchIndex } from "./state/search";
@@ -163,6 +164,8 @@ export function App() {
     Record<string, PageAnnotation[]>
   >({});
   const [activeSpanKey, setActiveSpanKey] = useState<string | null>(null);
+  const [pendingEditSelection, setPendingEditSelection] = useState<PendingEditSelection | null>(null);
+  const [pendingRotationByKey, setPendingRotationByKey] = useState<Record<string, number>>({});
   const [ocrLanguages, setOcrLanguages] = useState<OcrLanguage[] | null>(null);
   const [ocrLanguage, setOcrLanguage] = useState("");
   const [ocrProgress, setOcrProgress] = useState<OcrProgressPayload | null>(null);
@@ -187,13 +190,32 @@ export function App() {
   const [editFontSize, setEditFontSize] = useState<number>(14);
   const [editBold, setEditBold] = useState(false);
   const [editItalic, setEditItalic] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchByDoc, setSearchByDoc] = useState<
+    Record<number, { query: string; caseSensitive: boolean; activeIndex: number }>
+  >({});
   const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
-  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
   const [contextMenu, setContextMenu] = useState<SelectionContextMenuRequest | null>(null);
+  const activeSearch = (tabsState.activeDocId !== null ? searchByDoc[tabsState.activeDocId] : undefined) ?? {
+    query: "",
+    caseSensitive: false,
+    activeIndex: 0,
+  };
+  const searchQuery = activeSearch.query;
+  const searchCaseSensitive = activeSearch.caseSensitive;
+  const searchActiveIndex = activeSearch.activeIndex;
   const debouncedSearchQuery = useDebouncedValue(searchQuery, 150);
+  const updateActiveSearch = useCallback(
+    (patch: Partial<{ query: string; caseSensitive: boolean; activeIndex: number }>) => {
+      const id = tabsState.activeDocId;
+      if (id === null) return;
+      setSearchByDoc((prev) => {
+        const curr = prev[id] ?? { query: "", caseSensitive: false, activeIndex: 0 };
+        return { ...prev, [id]: { ...curr, ...patch } };
+      });
+    },
+    [tabsState.activeDocId],
+  );
   const sessionRestoredRef = useRef(false);
   const positionTimerRef = useRef<number | null>(null);
   const filePositionsRef = useRef(filePositions);
@@ -208,6 +230,10 @@ export function App() {
   // Tracks the version loaded (or currently in flight) for each `docId:pageIndex`.
   const textVersionRef = useRef<Map<string, number>>(new Map());
   const annotationsVersionRef = useRef<Map<string, number>>(new Map());
+  const rotationTimersRef = useRef<Map<string, number>>(new Map());
+  const rotationPendingDeltaRef = useRef<Map<string, number>>(new Map());
+  const rotationExpectedVersionRef = useRef<Map<string, number>>(new Map());
+  const savingDocIdsRef = useRef<Set<number>>(new Set());
   const tabsRef = useRef(tabsState.tabs);
   tabsRef.current = tabsState.tabs;
 
@@ -311,7 +337,17 @@ export function App() {
   useEffect(() => {
     setActiveSpanKey(null);
     setContextMenu(null);
+    setPendingEditSelection(null);
+    setSearchMatches([]);
   }, [tabsState.activeDocId]);
+
+  useEffect(() => {
+    setPendingEditSelection((prev) =>
+      prev && activeTab && (prev.docId !== activeTab.docId || prev.pageIndex !== activeTab.currentPage)
+        ? null
+        : prev,
+    );
+  }, [activeTab?.docId, activeTab?.currentPage]);
 
   useEffect(() => {
     if (!activeTab?.editMode) {
@@ -327,7 +363,7 @@ export function App() {
       restoreActive?: { path: string; index: number },
     ): Promise<number> => {
       if (paths.length === 0) return 0;
-      if (!isTauriRuntime()) {
+      if (!isTauriRuntime() && !isDemoMode()) {
         setGlobalError("Native file opening requires running inside the Tauri desktop app.");
         return 0;
       }
@@ -382,21 +418,30 @@ export function App() {
     [settings],
   );
 
-  // Restore previous session tabs once on startup when enabled.
+  // Open startup `.pdf` CLI args (Explorer double-click) or restore previous session tabs once.
   useEffect(() => {
     if (sessionRestoredRef.current || !isTauriRuntime() || isDemoMode()) return;
     sessionRestoredRef.current = true;
-    if (!settings.restoreSession) return;
-    const session = readSavedSession();
-    if (session.paths.length === 0) return;
-    const activeIndex = Math.min(
-      Math.max(0, session.activeIndex),
-      session.paths.length - 1,
-    );
-    void openPaths(session.paths, {
-      path: session.paths[activeIndex],
-      index: activeIndex,
-    });
+    void getStartupPathsCommand()
+      .then((startupPaths) => {
+        if (startupPaths.length > 0) {
+          return openPaths(startupPaths);
+        }
+        if (!settings.restoreSession) return 0;
+        const session = readSavedSession();
+        if (session.paths.length === 0) return 0;
+        const activeIndex = Math.min(
+          Math.max(0, session.activeIndex),
+          session.paths.length - 1,
+        );
+        return openPaths(session.paths, {
+          path: session.paths[activeIndex],
+          index: activeIndex,
+        });
+      })
+      .catch((err) => {
+        setGlobalError(formatError(err));
+      });
   }, [settings.restoreSession, openPaths]);
 
   // Persist open session tabs when restoreSession is enabled.
@@ -413,7 +458,7 @@ export function App() {
   }, [settings.restoreSession, tabsState.tabs, tabsState.activeDocId]);
 
   const handleOpenFile = useCallback(async () => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() && !isDemoMode()) {
       setGlobalError("Open PDF uses the native Tauri dialog — launch with `npm run tauri dev`.");
       return;
     }
@@ -429,6 +474,12 @@ export function App() {
 
   const finalizeCloseTab = useCallback((docId: number) => {
     scrollMapRef.current.delete(docId);
+    setSearchByDoc((prev) => {
+      if (!(docId in prev)) return prev;
+      const next = { ...prev };
+      delete next[docId];
+      return next;
+    });
     const prefix = `${docId}:`;
     for (const key of Array.from(textVersionRef.current.keys())) {
       if (key.startsWith(prefix)) textVersionRef.current.delete(key);
@@ -436,6 +487,28 @@ export function App() {
     for (const key of Array.from(annotationsVersionRef.current.keys())) {
       if (key.startsWith(prefix)) annotationsVersionRef.current.delete(key);
     }
+    for (const [key, timer] of Array.from(rotationTimersRef.current.entries())) {
+      if (key.startsWith(prefix)) {
+        window.clearTimeout(timer);
+        rotationTimersRef.current.delete(key);
+      }
+    }
+    for (const key of Array.from(rotationPendingDeltaRef.current.keys())) {
+      if (key.startsWith(prefix)) rotationPendingDeltaRef.current.delete(key);
+    }
+    for (const key of Array.from(rotationExpectedVersionRef.current.keys())) {
+      if (key.startsWith(prefix)) rotationExpectedVersionRef.current.delete(key);
+    }
+    setPendingRotationByKey((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) changed = true;
+        else next[k] = v;
+      }
+      return changed ? next : prev;
+    });
+    savingDocIdsRef.current.delete(docId);
     setPageTextByKey((prev) => {
       let changed = false;
       const next: Record<string, PageTextMap> = {};
@@ -520,6 +593,55 @@ export function App() {
 
   const handleToggleEditMode = useCallback(() => {
     if (!activeTab) return;
+    if (!activeTab.editMode) {
+      // Capture any active Reading Mode selection before switching to Edit Mode.
+      const sel = typeof window !== "undefined" ? window.getSelection() : null;
+      const selectedText = sel?.toString().trim() ?? "";
+      if (sel && sel.rangeCount > 0 && selectedText.length > 0) {
+        const range = sel.getRangeAt(0);
+        const anchorEl =
+          range.commonAncestorContainer instanceof Element
+            ? range.commonAncestorContainer
+            : range.commonAncestorContainer.parentElement;
+        const layerEl = anchorEl?.closest('[data-testid^="text-selection-layer-"]') as HTMLElement | null;
+        if (layerEl) {
+          const testId = layerEl.getAttribute("data-testid") ?? "";
+          const pageIndex = Number.parseInt(testId.replace("text-selection-layer-", ""), 10);
+          const page = Number.isFinite(pageIndex) ? activeTab.pages[pageIndex] : undefined;
+          if (page) {
+            const layerRect = layerEl.getBoundingClientRect();
+            const selRect = range.getBoundingClientRect();
+            let rect: PdfRect | null = null;
+            if (layerRect.width > 1 && layerRect.height > 1 && selRect.width > 0 && selRect.height > 0) {
+              const u1 = Math.min(1, Math.max(0, (selRect.left - layerRect.left) / layerRect.width));
+              const u2 = Math.min(1, Math.max(0, (selRect.right - layerRect.left) / layerRect.width));
+              const v1 = Math.min(1, Math.max(0, (selRect.top - layerRect.top) / layerRect.height));
+              const v2 = Math.min(1, Math.max(0, (selRect.bottom - layerRect.top) / layerRect.height));
+              const tl = displayNormalizedToPdf(u1, v1, page);
+              const tr = displayNormalizedToPdf(u2, v1, page);
+              const bl = displayNormalizedToPdf(u1, v2, page);
+              const br = displayNormalizedToPdf(u2, v2, page);
+              rect = {
+                left: Math.min(tl.x, tr.x, bl.x, br.x),
+                right: Math.max(tl.x, tr.x, bl.x, br.x),
+                top: Math.max(tl.y, tr.y, bl.y, br.y),
+                bottom: Math.min(tl.y, tr.y, bl.y, br.y),
+              };
+            }
+            setPendingEditSelection({
+              docId: activeTab.docId,
+              pageIndex,
+              selectedText,
+              rect,
+            });
+            setEditTool("text");
+            sel.removeAllRanges();
+          }
+        }
+      }
+    } else {
+      setPendingEditSelection(null);
+    }
     dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: !activeTab.editMode });
   }, [activeTab]);
 
@@ -545,15 +667,25 @@ export function App() {
     });
   }, []);
 
+  const handleToggleEditBold = useCallback(() => {
+    setEditBold((value) => !value);
+  }, []);
+
+  const handleToggleEditItalic = useCallback(() => {
+    setEditItalic((value) => !value);
+  }, []);
+
   const handleRequestTextMap = useCallback(
     (docId: number, pageIndex: number, version: number) => {
       const key = `${docId}:${pageIndex}`;
       if (textVersionRef.current.get(key) === version) return;
       textVersionRef.current.set(key, version);
       let cancelled = false;
+      let settled = false;
 
       void extractPageTextCommand(docId, pageIndex)
         .then((map) => {
+          settled = true;
           if (!cancelled && textVersionRef.current.get(key) === version) {
             setPageTextByKey((prev) => ({ ...prev, [key]: map }));
           }
@@ -567,7 +699,8 @@ export function App() {
         });
       return () => {
         cancelled = true;
-        if (textVersionRef.current.get(key) === version) {
+        // Keep resolved entries cached so toggling Edit Mode reuses spans without a redundant IPC call.
+        if (!settled && textVersionRef.current.get(key) === version) {
           textVersionRef.current.delete(key);
         }
       };
@@ -581,9 +714,11 @@ export function App() {
       if (annotationsVersionRef.current.get(key) === version) return;
       annotationsVersionRef.current.set(key, version);
       let cancelled = false;
+      let settled = false;
 
       void listPageAnnotationsCommand(docId, pageIndex)
         .then((annotations) => {
+          settled = true;
           if (!cancelled && annotationsVersionRef.current.get(key) === version) {
             setPageAnnotationsByKey((prev) => ({ ...prev, [key]: annotations }));
           }
@@ -597,7 +732,7 @@ export function App() {
         });
       return () => {
         cancelled = true;
-        if (annotationsVersionRef.current.get(key) === version) {
+        if (!settled && annotationsVersionRef.current.get(key) === version) {
           annotationsVersionRef.current.delete(key);
         }
       };
@@ -861,36 +996,126 @@ export function App() {
     });
   }, []);
 
+  const invalidatePageCache = useCallback((docId: number, pageIndex: number) => {
+    const key = `${docId}:${pageIndex}`;
+    textVersionRef.current.delete(key);
+    annotationsVersionRef.current.delete(key);
+    setPageTextByKey((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setPageAnnotationsByKey((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const handlePageDecoded = useCallback((docId: number, pageIndex: number, version: number) => {
+    const key = `${docId}:${pageIndex}`;
+    const expected = rotationExpectedVersionRef.current.get(key);
+    if (expected === undefined || version < expected) return;
+    rotationExpectedVersionRef.current.delete(key);
+    if (!rotationPendingDeltaRef.current.has(key)) {
+      setPendingRotationByKey((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }, []);
+
+  const handleConsumePendingEditSelection = useCallback(() => {
+    setPendingEditSelection(null);
+  }, []);
+
   const handleRotatePage = useCallback(
     (pageIndex: number) => {
       if (!activeTab) return;
-      void rotatePageCommand(activeTab.docId, pageIndex, 90)
-        .then((pages) => {
-          invalidateDocTextCache(activeTab.docId);
-          dispatch({ type: "setPages", docId: activeTab.docId, pages });
-        })
-        .catch((err) => {
-          dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
-        });
+      const docId = activeTab.docId;
+      const key = `${docId}:${pageIndex}`;
+      const nextDelta = ((rotationPendingDeltaRef.current.get(key) ?? 0) + 90) % 360;
+      rotationPendingDeltaRef.current.set(key, nextDelta);
+
+      // Immediate CSS preview while coalescing rapid clicks into one IPC call.
+      setPendingRotationByKey((prev) => ({
+        ...prev,
+        [key]: (prev[key] ?? 0) + 90,
+      }));
+
+      const prevTimer = rotationTimersRef.current.get(key);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timer = window.setTimeout(() => {
+        rotationTimersRef.current.delete(key);
+        const totalDelta = rotationPendingDeltaRef.current.get(key) ?? 0;
+        rotationPendingDeltaRef.current.delete(key);
+        if (totalDelta === 0) {
+          rotationExpectedVersionRef.current.delete(key);
+          setPendingRotationByKey((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          return;
+        }
+        const currentTab = tabsRef.current.find((t) => t.docId === docId);
+        const nextVersion = (currentTab?.pageVersions[pageIndex] ?? 0) + 1;
+        rotationExpectedVersionRef.current.set(key, nextVersion);
+        void rotatePageCommand(docId, pageIndex, totalDelta)
+          .then((pages) => {
+            invalidatePageCache(docId, pageIndex);
+            setActiveSpanKey((curr) => (curr && curr.startsWith(`${pageIndex}:`) ? null : curr));
+            setContextMenu((curr) => (curr && curr.pageIndex === pageIndex ? null : curr));
+            dispatch({ type: "setPageRotated", docId, pageIndex, pages });
+          })
+          .catch((err) => {
+            rotationExpectedVersionRef.current.delete(key);
+            setPendingRotationByKey((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            dispatch({ type: "setError", docId, error: formatError(err) });
+          });
+      }, 180);
+      rotationTimersRef.current.set(key, timer);
     },
-    [activeTab, invalidateDocTextCache],
+    [activeTab, invalidatePageCache],
   );
+
+  const handleRotateActivePage = useCallback(() => {
+    if (!activeTab) return;
+    handleRotatePage(activeTab.currentPage);
+  }, [activeTab, handleRotatePage]);
 
   const handleDeletePage = useCallback(
     (pageIndex: number) => {
       if (!activeTab) return;
-      void deletePagesCommand(activeTab.docId, [pageIndex])
+      const docId = activeTab.docId;
+      void deletePagesCommand(docId, [pageIndex])
         .then((pages) => {
-          invalidateDocTextCache(activeTab.docId);
+          invalidateDocTextCache(docId);
+          setActiveSpanKey(null);
+          setContextMenu(null);
+          setPendingEditSelection(null);
+          setSearchMatches([]);
           dispatch({
             type: "setPages",
-            docId: activeTab.docId,
+            docId,
             pages,
             currentPage: Math.min(pageIndex, pages.length - 1),
           });
         })
         .catch((err) => {
-          dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+          dispatch({ type: "setError", docId, error: formatError(err) });
         });
     },
     [activeTab, invalidateDocTextCache],
@@ -899,13 +1124,18 @@ export function App() {
   const handleReorderPages = useCallback(
     (newOrder: number[]) => {
       if (!activeTab) return;
-      void reorderPagesCommand(activeTab.docId, newOrder)
+      const docId = activeTab.docId;
+      void reorderPagesCommand(docId, newOrder)
         .then((pages) => {
-          invalidateDocTextCache(activeTab.docId);
-          dispatch({ type: "setPages", docId: activeTab.docId, pages });
+          invalidateDocTextCache(docId);
+          setActiveSpanKey(null);
+          setContextMenu(null);
+          setPendingEditSelection(null);
+          setSearchMatches([]);
+          dispatch({ type: "setPages", docId, pages });
         })
         .catch((err) => {
-          dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+          dispatch({ type: "setError", docId, error: formatError(err) });
         });
     },
     [activeTab, invalidateDocTextCache],
@@ -1026,6 +1256,8 @@ export function App() {
   }, [activeTab, applyEditResult]);
 
   const saveTab = useCallback(async (tab: DocumentTab, saveAs: boolean): Promise<boolean> => {
+    if (savingDocIdsRef.current.has(tab.docId)) return false;
+    savingDocIdsRef.current.add(tab.docId);
     try {
       let targetPath: string | null = null;
       if (saveAs || !tab.path) {
@@ -1040,12 +1272,19 @@ export function App() {
         path: saved.path,
         title: saved.title || fileNameFromPath(saved.path),
       });
+      setRecentFiles((prev) => {
+        const next = pushRecentFile(prev, saved.path);
+        writeRecentFiles(next);
+        return next;
+      });
       return true;
     } catch (err) {
       // Hint Save As when a plain save fails (locked file, permissions, etc.).
       const hint = saveAs ? "" : " Try “Save As…” to save to a new location.";
       dispatch({ type: "setError", docId: tab.docId, error: `${formatError(err)}${hint}` });
       return false;
+    } finally {
+      savingDocIdsRef.current.delete(tab.docId);
     }
   }, []);
 
@@ -1152,22 +1391,22 @@ export function App() {
     setSearchFocusSeq((prev) => prev + 1);
   }, [activeTab]);
 
-  const handleChangeSearchQuery = useCallback((next: string) => {
-    setSearchQuery(next);
-    setSearchActiveIndex(0);
-    if (!next.trim()) setSearchMatches([]);
-  }, []);
+  const handleChangeSearchQuery = useCallback(
+    (next: string) => {
+      updateActiveSearch({ query: next, activeIndex: 0 });
+      if (!next.trim()) setSearchMatches([]);
+    },
+    [updateActiveSearch],
+  );
 
   const handleToggleSearchCase = useCallback(() => {
-    setSearchCaseSensitive((prev) => !prev);
-    setSearchActiveIndex(0);
-  }, []);
+    updateActiveSearch({ caseSensitive: !searchCaseSensitive, activeIndex: 0 });
+  }, [updateActiveSearch, searchCaseSensitive]);
 
   const handleClearSearch = useCallback(() => {
-    setSearchQuery("");
+    updateActiveSearch({ query: "", activeIndex: 0 });
     setSearchMatches([]);
-    setSearchActiveIndex(0);
-  }, []);
+  }, [updateActiveSearch]);
 
   const handleContextMenuRequest = useCallback((request: SelectionContextMenuRequest) => {
     setContextMenu(request);
@@ -1185,11 +1424,10 @@ export function App() {
     (text: string) => {
       const cleaned = text.trim();
       if (!activeTab || !cleaned) return;
-      setSearchQuery(cleaned);
-      setSearchActiveIndex(0);
+      updateActiveSearch({ query: cleaned, activeIndex: 0 });
       setSearchFocusSeq((prev) => prev + 1);
     },
-    [activeTab],
+    [activeTab, updateActiveSearch],
   );
 
   const handleEditSpanFromMenu = useCallback(
@@ -1205,18 +1443,16 @@ export function App() {
   );
 
   const handleToolAction = useCallback(
-    (action: "split" | "merge" | "rotate" | "deletePage") => {
+    (action: "split" | "merge" | "deletePage") => {
       if (action === "split") {
         if (activeTab) setActiveModal("split");
       } else if (action === "merge") {
         setActiveModal("merge");
-      } else if (action === "rotate") {
-        if (activeTab) handleRotatePage(activeTab.currentPage);
       } else if (action === "deletePage") {
         if (activeTab) handleDeletePage(activeTab.currentPage);
       }
     },
-    [activeTab, handleRotatePage, handleDeletePage],
+    [activeTab, handleDeletePage],
   );
 
   const jumpToSearchMatch = useCallback(
@@ -1242,9 +1478,9 @@ export function App() {
   const activeDocId = activeTab?.docId ?? null;
   const activePageVersionsKey = activeTab ? JSON.stringify(activeTab.pageVersions) : "";
   useEffect(() => {
+    if (debouncedSearchQuery !== searchQuery) return;
     if (activeDocId === null || !debouncedSearchQuery.trim()) {
       setSearchMatches([]);
-      setSearchActiveIndex(0);
       return;
     }
     let cancelled = false;
@@ -1252,7 +1488,13 @@ export function App() {
       .then((matches) => {
         if (cancelled) return;
         setSearchMatches(matches);
-        setSearchActiveIndex(0);
+        setSearchByDoc((prev) => {
+          const curr = prev[activeDocId] ?? { query: "", caseSensitive: false, activeIndex: 0 };
+          const clamped = matches.length > 0 ? Math.min(curr.activeIndex, matches.length - 1) : 0;
+          return clamped === curr.activeIndex
+            ? prev
+            : { ...prev, [activeDocId]: { ...curr, activeIndex: clamped } };
+        });
         const doc = tabsRef.current.find((t) => t.docId === activeDocId);
         if (doc && matches.length > 0) {
           jumpToSearchMatch(matches[0], doc);
@@ -1266,17 +1508,17 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeDocId, debouncedSearchQuery, searchCaseSensitive, activePageVersionsKey, jumpToSearchMatch]);
+  }, [activeDocId, searchQuery, debouncedSearchQuery, searchCaseSensitive, activePageVersionsKey, jumpToSearchMatch]);
 
   const handleStepSearchMatch = useCallback(
     (delta: 1 | -1) => {
       if (!activeTab || searchMatches.length === 0) return;
       const nextIndex = stepSearchIndex(searchActiveIndex, delta, searchMatches.length);
-      setSearchActiveIndex(nextIndex);
+      updateActiveSearch({ activeIndex: nextIndex });
       const target = searchMatches[nextIndex];
       if (target) jumpToSearchMatch(target, activeTab);
     },
-    [activeTab, searchMatches, searchActiveIndex, jumpToSearchMatch],
+    [activeTab, searchMatches, searchActiveIndex, updateActiveSearch, jumpToSearchMatch],
   );
 
   const handleDismissError = useCallback(() => {
@@ -1444,6 +1686,10 @@ export function App() {
               onPickCustomColor={handlePickCustomColor}
               searchMatches={searchMatches}
               activeSearchMatchIndex={searchActiveIndex}
+              pendingRotationByKey={pendingRotationByKey}
+              pendingEditSelection={pendingEditSelection}
+              onConsumePendingEditSelection={handleConsumePendingEditSelection}
+              onPageDecoded={handlePageDecoded}
               onSyncPage={handleSyncPage}
               onSyncZoom={handleSyncZoom}
               onSyncScroll={handleSyncScroll}
@@ -1457,8 +1703,8 @@ export function App() {
               onChangeEditColor={setEditColorId}
               onChangeEditFontFamily={setEditFontFamily}
               onChangeEditFontSize={setEditFontSize}
-              onToggleEditBold={() => setEditBold((value) => !value)}
-              onToggleEditItalic={() => setEditItalic((value) => !value)}
+              onToggleEditBold={handleToggleEditBold}
+              onToggleEditItalic={handleToggleEditItalic}
               onQuickAnnotate={handleQuickAnnotate}
               onContextMenuRequest={handleContextMenuRequest}
               onRemoveAnnotation={handleRemoveAnnotationFromViewport}
@@ -1475,6 +1721,7 @@ export function App() {
               onReorderPages={handleReorderPages}
             />
             <FloatingControlPill
+              docId={activeTabWithScroll.docId}
               pageCount={activeTabWithScroll.pages.length}
               currentPage={activeTabWithScroll.currentPage}
               zoom={activeTabWithScroll.zoom}
@@ -1506,8 +1753,9 @@ export function App() {
               onPickCustomColor={handlePickCustomColor}
               onChangeEditFontFamily={setEditFontFamily}
               onChangeEditFontSize={setEditFontSize}
-              onToggleEditBold={() => setEditBold((value) => !value)}
-              onToggleEditItalic={() => setEditItalic((value) => !value)}
+              onToggleEditBold={handleToggleEditBold}
+              onToggleEditItalic={handleToggleEditItalic}
+              onRotatePage={handleRotateActivePage}
               onUndo={() => void handleUndo()}
               onRedo={() => void handleRedo()}
               onSave={handleSave}

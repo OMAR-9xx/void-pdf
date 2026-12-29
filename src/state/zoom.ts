@@ -264,22 +264,44 @@ export function anchoredContinuousScroll(
   viewportHeight: number,
   anchorX: number,
   anchorY: number,
+  twoPage = false,
 ): ScrollOffset {
   if (pages.length === 0 || oldZoom <= 0 || newZoom <= 0) {
     return { x: 0, y: 0 };
   }
-  const maxWidthPt = pages.reduce((acc, p) => Math.max(acc, p.widthPt), 0);
+  const oldLayout = buildContinuousLayout(pages, oldZoom, viewportWidth, twoPage);
+  const newLayout = buildContinuousLayout(pages, newZoom, viewportWidth, twoPage);
+  let maxRowWidthPt = 0;
+  if (twoPage) {
+    for (let i = 0; i < pages.length; i += 2) {
+      const leftW = pages[i].widthPt;
+      const rightW = i + 1 < pages.length ? pages[i + 1].widthPt : 0;
+      const gap = rightW > 0 ? PAGE_GAP / oldZoom : 0;
+      maxRowWidthPt = Math.max(maxRowWidthPt, leftW + rightW + gap);
+    }
+  } else {
+    maxRowWidthPt = pages.reduce((acc, p) => Math.max(acc, p.widthPt), 0);
+  }
+  const newRowWidthPt = twoPage
+    ? (() => {
+        let w = 0;
+        for (let i = 0; i < pages.length; i += 2) {
+          const leftW = pages[i].widthPt;
+          const rightW = i + 1 < pages.length ? pages[i + 1].widthPt : 0;
+          w = Math.max(w, leftW + rightW + (rightW > 0 ? PAGE_GAP / newZoom : 0));
+        }
+        return w;
+      })()
+    : maxRowWidthPt;
   const x = anchoredAxisScroll(
     oldScroll.x,
-    maxWidthPt * oldZoom,
-    maxWidthPt * newZoom,
+    maxRowWidthPt * oldZoom,
+    newRowWidthPt * newZoom,
     viewportWidth,
     anchorX,
     VIEW_MARGIN,
   );
 
-  const oldLayout = buildContinuousLayout(pages, oldZoom, viewportWidth);
-  const newLayout = buildContinuousLayout(pages, newZoom, viewportWidth);
   const maxScrollY = Math.max(0, newLayout.contentHeight - viewportHeight);
   if (maxScrollY <= 0) {
     return { x, y: 0 };

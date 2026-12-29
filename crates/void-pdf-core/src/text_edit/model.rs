@@ -189,6 +189,10 @@ pub struct TextSpan {
     /// Additional content-stream operator indices merged into this span (same stream as `id`).
     #[serde(default)]
     pub extra_stream_ops: Vec<usize>,
+    /// True when this span combines multiple adjacent raw PDF spans on the same baseline
+    /// into one logical editable line (edited via Cover & Replace over the union bbox).
+    #[serde(default)]
+    pub is_merged_line: bool,
 }
 
 /// Extracted text spans for one page in deterministic reading order.
@@ -433,6 +437,7 @@ mod tests {
             editability: Editability::Direct,
             is_ocr: false,
             extra_stream_ops: Vec::new(),
+            is_merged_line: false,
         }
     }
 

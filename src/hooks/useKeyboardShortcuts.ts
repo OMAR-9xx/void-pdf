@@ -34,12 +34,15 @@ interface KeyLikeEvent {
   preventDefault: () => void;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (typeof HTMLElement === "undefined" || !(target instanceof HTMLElement)) return false;
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { tagName?: unknown; isContentEditable?: unknown };
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
   return (
-    target.tagName === "INPUT" ||
-    target.tagName === "TEXTAREA" ||
-    target.isContentEditable
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    el.isContentEditable === true
   );
 }
 
@@ -49,6 +52,27 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
   const key = event.key;
   const lower = key.toLowerCase();
   const editingInput = isEditableTarget(event.target);
+
+  // Always intercept browser zoom hotkeys so WebView2 never scales the UI chrome.
+  if (mod && (key === "0" || key === "+" || key === "=" || key === "-" || key === "_")) {
+    event.preventDefault();
+    if (!handlers.hasDoc || editingInput) {
+      return true;
+    }
+    if (key === "0") {
+      handlers.onZoomReset();
+    } else if (key === "+" || key === "=") {
+      handlers.onZoomIn();
+    } else {
+      handlers.onZoomOut();
+    }
+    return true;
+  }
+
+  // Never fire global shortcuts while focus is in an editable control (input/textarea/select/contentEditable).
+  if (editingInput) {
+    return false;
+  }
 
   if (mod && lower === "o") {
     event.preventDefault();
@@ -96,8 +120,7 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
     return true;
   }
 
-  // Guard document Undo/Redo so native input/textarea undo/redo keeps working while typing.
-  if (handlers.hasDoc && !editingInput && mod && lower === "z") {
+  if (handlers.hasDoc && mod && lower === "z") {
     event.preventDefault();
     if (event.shiftKey) {
       handlers.onRedo();
@@ -106,7 +129,7 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
     }
     return true;
   }
-  if (handlers.hasDoc && !editingInput && mod && lower === "y") {
+  if (handlers.hasDoc && mod && lower === "y") {
     event.preventDefault();
     handlers.onRedo();
     return true;
@@ -117,31 +140,14 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
     key === "Escape" &&
     handlers.hasDoc &&
     handlers.editMode &&
-    !handlers.hasActiveSpanEditor &&
-    !editingInput
+    !handlers.hasActiveSpanEditor
   ) {
     event.preventDefault();
     handlers.onEscapeEdit();
     return true;
   }
 
-  // Always intercept browser zoom hotkeys so WebView2 never scales the UI chrome.
-  if (mod && (key === "0" || key === "+" || key === "=" || key === "-" || key === "_")) {
-    event.preventDefault();
-    if (!handlers.hasDoc || editingInput) {
-      return true;
-    }
-    if (key === "0") {
-      handlers.onZoomReset();
-    } else if (key === "+" || key === "=") {
-      handlers.onZoomIn();
-    } else {
-      handlers.onZoomOut();
-    }
-    return true;
-  }
-
-  if (!handlers.hasDoc || editingInput) {
+  if (!handlers.hasDoc) {
     return false;
   }
 

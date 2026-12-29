@@ -266,6 +266,30 @@ export function createDemoDocument(): DocumentInfo {
   };
 }
 
+let nextDemoDocId = DEMO_DOC_ID + 1;
+
+export function demoOpenDocument(path: string): DocumentInfo {
+  for (const [docId, existing] of demoDocs.entries()) {
+    if (existing.path === path) {
+      return {
+        docId,
+        path: existing.path,
+        title: existing.path.split(/[\\/]/).pop() || "Demo Document.pdf",
+        pages: existing.pages.map((p) => ({ ...p.info })),
+      };
+    }
+  }
+  const docId = nextDemoDocId++;
+  const state = getDemoState(docId);
+  state.path = path;
+  return {
+    docId,
+    path,
+    title: path.split(/[\\/]/).pop() || "Demo Document.pdf",
+    pages: state.pages.map((p) => ({ ...p.info })),
+  };
+}
+
 export function demoExtractPageText(docId: number, pageIndex: number): PageTextMap {
   const state = getDemoState(docId);
   const page = state.pages[pageIndex];

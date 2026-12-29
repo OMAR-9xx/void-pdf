@@ -69,7 +69,7 @@ interface UnifiedTopBarProps {
   onRedo: () => void;
   onFind: () => void;
   onToggleEditMode: () => void;
-  onToolAction: (action: "split" | "merge" | "rotate" | "deletePage") => void;
+  onToolAction: (action: "split" | "merge" | "deletePage") => void;
   onRecognizeText: () => void;
   settings: AppSettings;
   onChangeTheme: (theme: ThemeMode) => void;
@@ -158,8 +158,19 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
     };
   }, [openMenu]);
 
+  // Close menus whenever switching tabs or closing the active document.
+  useEffect(() => {
+    setOpenMenu(null);
+    setRecentOpen(false);
+  }, [activeDocId]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as { tagName?: unknown; isContentEditable?: unknown } | null;
+      const tag = typeof target?.tagName === "string" ? target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable === true) {
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key === ",") {
         event.preventDefault();
         setOpenMenu((current) => (current === "settings" ? null : "settings"));
@@ -227,14 +238,9 @@ export const UnifiedTopBar = memo(function UnifiedTopBar({
         onSelect: onRecognizeText,
       },
       {
-        label: "Rotate Current Page 90° CW",
-        disabled: !hasActiveDoc,
-        dividerBefore: true,
-        onSelect: () => onToolAction("rotate"),
-      },
-      {
         label: "Delete Current Page",
         disabled: !hasActiveDoc,
+        dividerBefore: true,
         onSelect: () => onToolAction("deletePage"),
       },
     ],

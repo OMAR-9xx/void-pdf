@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, RotateCw, Trash2 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
-import { getOutlineCommand, pageImageUrl } from "../hooks/usePdfCommands";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { getOutlineCommand, pageImageUrl, setInternalDragActive } from "../hooks/usePdfCommands";
 import type { OutlineItem, PageInfo } from "../state/types";
 import { exactTargetWidthPx, fitScale, scalePercentForRender } from "../state/zoom";
 
@@ -68,19 +68,35 @@ export const ThumbnailSidebar = memo(function ThumbnailSidebar({
     if (el) el.scrollIntoView({ block: "nearest" });
   }, [currentPage, docId, open, tab]);
 
-  const handleDropOn = (targetIndex: number) => {
-    if (dragFrom === null || dragFrom === targetIndex) {
-      setDragFrom(null);
-      setDragOver(null);
-      return;
-    }
-    const order = pages.map((_, i) => i);
-    const [moved] = order.splice(dragFrom, 1);
-    order.splice(targetIndex, 0, moved);
+  const handleDropOn = useCallback((targetIndex: number) => {
+    setDragFrom((from) => {
+      if (from === null || from === targetIndex) return null;
+      const order = pages.map((_, i) => i);
+      const [moved] = order.splice(from, 1);
+      order.splice(targetIndex, 0, moved);
+      onReorderPages(order);
+      return null;
+    });
+    setDragOver(null);
+  }, [pages, onReorderPages]);
+
+  const handleDragStart = useCallback((pageIndex: number) => {
+    setDragFrom(pageIndex);
+  }, []);
+
+  const handleDragEnter = useCallback((pageIndex: number) => {
+    setDragOver(pageIndex);
+  }, []);
+
+  const handleDragEnd = useCallback(() => {
     setDragFrom(null);
     setDragOver(null);
-    onReorderPages(order);
-  };
+  }, []);
+
+  const registerItemRef = useCallback((pageIndex: number, node: HTMLDivElement | null) => {
+    if (node) itemRefs.current.set(pageIndex, node);
+    else itemRefs.current.delete(pageIndex);
+  }, []);
 
   return (
     <aside
@@ -149,17 +165,11 @@ export const ThumbnailSidebar = memo(function ThumbnailSidebar({
                 onSelect={onSelectPage}
                 onRotate={onRotatePage}
                 onDelete={onDeletePage}
-                onDragStart={() => setDragFrom(index)}
-                onDragEnter={() => setDragOver(index)}
-                onDragEnd={() => {
-                  setDragFrom(null);
-                  setDragOver(null);
-                }}
-                onDrop={() => handleDropOn(index)}
-                registerRef={(node) => {
-                  if (node) itemRefs.current.set(index, node);
-                  else itemRefs.current.delete(index);
-                }}
+                onDragStart={handleDragStart}
+                onDragEnter={handleDragEnter}
+                onDragEnd={handleDragEnd}
+                onDrop={handleDropOn}
+                registerRef={registerItemRef}
               />
             ))}
           </div>
@@ -274,11 +284,11 @@ interface ThumbnailItemProps {
   onSelect: (pageIndex: number) => void;
   onRotate: (pageIndex: number) => void;
   onDelete: (pageIndex: number) => void;
-  onDragStart: () => void;
-  onDragEnter: () => void;
+  onDragStart: (pageIndex: number) => void;
+  onDragEnter: (pageIndex: number) => void;
   onDragEnd: () => void;
-  onDrop: () => void;
-  registerRef: (node: HTMLDivElement | null) => void;
+  onDrop: (pageIndex: number) => void;
+  registerRef: (pageIndex: number, node: HTMLDivElement | null) => void;
 }
 
 const ThumbnailItem = memo(function ThumbnailItem({
@@ -336,19 +346,33 @@ const ThumbnailItem = memo(function ThumbnailItem({
     <div
       ref={(node) => {
         hostRef.current = node;
-        registerRef(node);
+        registerRef(pageIndex, node);
       }}
       draggable
-      onDragStart={onDragStart}
+      onDragStart={(event) => {
+        event.stopPropagation();
+        event.dataTransfer.effectAllowed = "move";
+        setInternalDragActive(true);
+        onDragStart(pageIndex);
+      }}
       onDragEnter={(event) => {
         event.preventDefault();
-        onDragEnter();
+        event.stopPropagation();
+        onDragEnter(pageIndex);
       }}
-      onDragOver={(event) => event.preventDefault()}
-      onDragEnd={onDragEnd}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onDragEnd={() => {
+        setInternalDragActive(false);
+        onDragEnd();
+      }}
       onDrop={(event) => {
         event.preventDefault();
-        onDrop();
+        event.stopPropagation();
+        setInternalDragActive(false);
+        onDrop(pageIndex);
       }}
       className={[
         "group relative flex w-full flex-col items-center rounded-xl px-2 py-2.5 transition-colors duration-150",

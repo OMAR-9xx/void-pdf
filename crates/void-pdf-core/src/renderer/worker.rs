@@ -34,11 +34,10 @@ use crate::pdf_ops::{MergeSource, SplitMode, merge, parse_page_ranges, remove, r
 use crate::text_edit::mutate::resolve_fallback_standard_font;
 use crate::text_edit::{
     AnnotationKind, EditHistory, Editability, HistoryAction, OutlineItem, PageAnnotation,
-    PageTextMap, PdfRect, SearchMatch, TextSpanId, TextStyleOverride,
-    add_markup_annotation, add_text_box as add_page_text_box, apply_annotation_patch,
-    apply_text_edit_styled, extract_page_text as extract_page_text_map, list_markup_annotations,
-    merge_same_line_rects, remove_annotation as remove_page_annotation, replace_page_content,
-    replace_stream_content,
+    PageTextMap, PdfRect, SearchMatch, TextSpanId, TextStyleOverride, add_markup_annotation,
+    add_text_box as add_page_text_box, apply_annotation_patch, apply_text_edit_styled,
+    extract_page_text as extract_page_text_map, list_markup_annotations, merge_same_line_rects,
+    remove_annotation as remove_page_annotation, replace_page_content, replace_stream_content,
 };
 
 use super::cache::{
@@ -134,6 +133,7 @@ enum WorkerCommand {
         page_index: usize,
         scale_bucket: u32,
         target_width_px: Option<u32>,
+        render_gen: Option<u64>,
         reply: Sender<Result<RenderedPng, AppError>>,
     },
     RenderPageRgba {
@@ -302,6 +302,8 @@ struct RenderWorkerInner {
     urgent_commands: Sender<WorkerCommand>,
     page_cache: Arc<Mutex<BitmapCache>>,
     thumb_cache: Arc<Mutex<BitmapCache>>,
+    render_seq: Arc<AtomicU64>,
+    latest_render: Arc<Mutex<HashMap<(DocId, usize), u64>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -321,11 +323,20 @@ impl RenderWorker {
         )));
         let page_cache_worker = Arc::clone(&page_cache);
         let thumb_cache_worker = Arc::clone(&thumb_cache);
+        let render_seq = Arc::new(AtomicU64::new(1));
+        let latest_render = Arc::new(Mutex::new(HashMap::new()));
+        let latest_render_worker = Arc::clone(&latest_render);
 
         let thread = std::thread::Builder::new()
             .name("pdfium-worker".to_string())
             .spawn(move || {
-                worker_main(urgent_rx, command_rx, page_cache_worker, thumb_cache_worker)
+                worker_main(
+                    urgent_rx,
+                    command_rx,
+                    page_cache_worker,
+                    thumb_cache_worker,
+                    latest_render_worker,
+                )
             })?;
 
         Ok(Self {
@@ -334,6 +345,8 @@ impl RenderWorker {
                 urgent_commands: urgent_tx,
                 page_cache,
                 thumb_cache,
+                render_seq,
+                latest_render,
                 thread: Mutex::new(Some(thread)),
             }),
         })
@@ -421,16 +434,27 @@ impl RenderWorker {
             }
         }
 
+        let is_thumb = width_override.is_some_and(|w| w <= THUMBNAIL_MAX_WIDTH_PX);
+        let render_gen = if is_thumb {
+            None
+        } else {
+            let seq = self.inner.render_seq.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = self.inner.latest_render.lock() {
+                guard.insert((doc_id, page_index), seq);
+            }
+            Some(seq)
+        };
         let (tx, rx) = bounded(1);
         let cmd = WorkerCommand::RenderPagePng {
             doc_id,
             page_index,
             scale_bucket: bucket,
             target_width_px: width_override,
+            render_gen,
             reply: tx,
         };
         // Active page renders jump ahead of queued background text extraction; thumbnails don't.
-        if width_override.is_some_and(|w| w <= THUMBNAIL_MAX_WIDTH_PX) {
+        if is_thumb {
             self.send(cmd)?;
         } else {
             self.send_urgent(cmd)?;
@@ -837,6 +861,18 @@ impl RenderWorker {
         self.send(WorkerCommand::PanicForTest)
     }
 
+    /// Returns a snapshot of whether `(doc_id, page_index, width_px)` is currently cached.
+    #[cfg(test)]
+    pub fn is_page_cached(&self, doc_id: DocId, page_index: usize, width_px: u32) -> bool {
+        let key = CacheKey {
+            doc_id,
+            page_index,
+            width_px,
+        };
+        let cache = self.cache_for_width(width_px);
+        cache.lock().is_ok_and(|g| g.peek(&key).is_some())
+    }
+
     pub fn shutdown(&self) {
         let _ = self.inner.urgent_commands.send(WorkerCommand::Shutdown);
         if let Ok(mut slot) = self.inner.thread.lock()
@@ -912,6 +948,7 @@ fn worker_main(
     commands: Receiver<WorkerCommand>,
     page_cache: Arc<Mutex<BitmapCache>>,
     thumb_cache: Arc<Mutex<BitmapCache>>,
+    latest_render: Arc<Mutex<HashMap<(DocId, usize), u64>>>,
 ) {
     let mut pdfium: Option<&'static Pdfium> = None;
     let mut documents: HashMap<DocId, OpenEntry> = HashMap::new();
@@ -959,6 +996,9 @@ fn worker_main(
                 if let Ok(mut cache) = thumb_cache.lock() {
                     cache.remove_doc(doc_id);
                 }
+                if let Ok(mut guard) = latest_render.lock() {
+                    guard.retain(|(id, _), _| *id != doc_id);
+                }
                 let _ = reply.send(());
             }
             WorkerCommand::RenderPagePng {
@@ -966,8 +1006,18 @@ fn worker_main(
                 page_index,
                 scale_bucket: bucket,
                 target_width_px,
+                render_gen,
                 reply,
             } => {
+                // Latest-wins cancellation: skip superseded zoom/width renders for this page.
+                if let Some(req_gen) = render_gen
+                    && let Ok(guard) = latest_render.lock()
+                    && guard.get(&(doc_id, page_index)).copied() != Some(req_gen)
+                {
+                    let _ =
+                        reply.send(Err(AppError::InvalidInput("render superseded".to_string())));
+                    return;
+                }
                 let result = match documents.get(&doc_id) {
                     None => Err(AppError::InvalidInput(format!(
                         "document {doc_id} is closed"
@@ -1645,6 +1695,7 @@ fn edit_entry_text_span(
         })?;
 
     let direct = if span.id.stream_op_index.is_some()
+        && !span.is_merged_line
         && !matches!(span.editability, Editability::Unsupported { .. })
     {
         let lopdf_doc = ensure_lopdf_doc(entry)?;
@@ -1689,9 +1740,7 @@ fn edit_entry_text_span(
                 .filter(|size| size.is_finite())
                 .unwrap_or(span.font.size_pt)
                 .clamp(4.0, 200.0);
-            let fg_rgb = style
-                .and_then(|s| s.color_rgb)
-                .unwrap_or([0.0, 0.0, 0.0]);
+            let fg_rgb = style.and_then(|s| s.color_rgb).unwrap_or([0.0, 0.0, 0.0]);
             let cover_style = OcrCoverStyle {
                 bg_rgb,
                 fg_rgb,
@@ -1938,7 +1987,8 @@ fn rotate_entry_page(
     }
 
     entry.history.mark_structural_change();
-    invalidate_doc_caches(doc_id, page_cache, thumb_cache);
+    // Surgically evict only the rotated page so unaffected page/thumbnail bitmaps stay warm.
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
     Ok(entry.meta.clone())
 }
 
@@ -2638,6 +2688,65 @@ mod tests {
         let rendered = worker.render_page_rgba(1, 0, 90)?;
         assert_eq!(rendered.width, 90);
         assert_eq!(rendered.height, 135);
+        worker.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_page_invalidates_only_target_page_cache() -> Result<(), Box<dyn std::error::Error>> {
+        if locate_library().is_err() {
+            if std::env::var_os("PDFIUM_REQUIRE").is_some() {
+                return Err("PDFium is required but unavailable".into());
+            }
+            return Ok(());
+        }
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+        });
+        let page2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![lopdf::Object::Reference(page1), lopdf::Object::Reference(page2)],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes)?;
+
+        let worker = RenderWorker::spawn()?;
+        worker.open_document_bytes(1, bytes)?;
+        worker.render_page_png_with_width(1, 0, 100, Some(600))?;
+        worker.render_page_png_with_width(1, 1, 100, Some(600))?;
+        assert!(worker.is_page_cached(1, 0, 600));
+        assert!(worker.is_page_cached(1, 1, 600));
+
+        // Coalesced 180-degree rotation invalidates only page 0.
+        let meta = worker.rotate_page(1, 0, 180)?;
+        assert_eq!(meta.pages[0].geometry.rotation().degrees(), 180);
+        assert_eq!(meta.pages[1].geometry.rotation().degrees(), 0);
+        assert!(!worker.is_page_cached(1, 0, 600));
+        assert!(worker.is_page_cached(1, 1, 600));
+
+        // Subsequent 90-degree rotation settles at 270 and still preserves page 1.
+        let meta2 = worker.rotate_page(1, 0, 90)?;
+        assert_eq!(meta2.pages[0].geometry.rotation().degrees(), 270);
+        assert!(!worker.is_page_cached(1, 0, 600));
+        assert!(worker.is_page_cached(1, 1, 600));
         worker.shutdown();
         Ok(())
     }

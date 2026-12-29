@@ -1,5 +1,5 @@
 import { Check, Copy, ExternalLink, Github } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import appLogo from "../assets/logo.png";
 import { isTauriRuntime } from "../hooks/usePdfCommands";
 import type { ThemeMode } from "../state/types";
@@ -68,6 +68,12 @@ export const ReportBugModal = memo(function ReportBugModal({
   onClose,
 }: ReportBugModalProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
   const diagnostics = useMemo(() => buildDiagnostics(theme), [theme]);
   const issueUrl = `${REPO_ISSUES_URL}?title=${encodeURIComponent("[Bug] ")}&body=${encodeURIComponent(
     `### What happened?\n\n### Steps to reproduce\n1. \n\n### Diagnostics\n\`\`\`\n${diagnostics}\n\`\`\`\n`,
@@ -88,7 +94,8 @@ export const ReportBugModal = memo(function ReportBugModal({
       document.body.removeChild(textarea);
       setCopied(true);
     }
-    window.setTimeout(() => setCopied(false), 2000);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
   };
 
   return (

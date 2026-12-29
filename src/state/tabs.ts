@@ -30,6 +30,7 @@ export type TabsAction =
   | { type: "setViewMode"; docId: number; viewMode: ViewMode }
   | { type: "setViewLayout"; docId: number; viewLayout: ViewLayout }
   | { type: "setPages"; docId: number; pages: PageInfo[]; currentPage?: number }
+  | { type: "setPageRotated"; docId: number; pageIndex: number; pages: PageInfo[] }
   | { type: "setScroll"; docId: number; scrollOffset: ScrollOffset }
   | { type: "setError"; docId: number; error: string | null }
   | { type: "setEditMode"; docId: number; editMode: boolean }
@@ -162,6 +163,23 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
           canRedo: false,
           error: null,
           pageVersions: nextVersions,
+        };
+      });
+
+    case "setPageRotated":
+      return updateTab(state, action.docId, (tab) => {
+        const nextVersion = (tab.pageVersions[action.pageIndex] ?? 0) + 1;
+        return {
+          ...tab,
+          pages: action.pages,
+          isDirty: true,
+          canUndo: false,
+          canRedo: false,
+          error: null,
+          pageVersions: {
+            ...tab.pageVersions,
+            [action.pageIndex]: nextVersion,
+          },
         };
       });
 

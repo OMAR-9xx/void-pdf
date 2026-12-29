@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { pageImageUrl } from "../hooks/usePdfCommands";
 import type { EditColorId, EditTool, FontFamilyId } from "../state/annotations";
@@ -32,7 +32,7 @@ import {
   stepZoom,
   wheelDeltaToZoomFactor,
 } from "../state/zoom";
-import { TextEditOverlay } from "./TextEditOverlay";
+import { TextEditOverlay, type PendingEditSelection } from "./TextEditOverlay";
 import {
   TextSelectionLayer,
   type SelectionContextMenuRequest,
@@ -43,6 +43,9 @@ const PAGE_LOAD_TIMEOUT_MS = 15_000;
 
 /** Wait for scrolling to settle before firing background page text/annotation queries. */
 const PAGE_QUERY_SETTLE_MS = 180;
+
+/** Shared stable empty array so pages without annotations keep React.memo hits. */
+const EMPTY_ANNOTATIONS: PageAnnotation[] = [];
 
 export interface ZoomRequest {
   seq: number;
@@ -77,6 +80,10 @@ interface DocumentViewportProps {
   editItalic: boolean;
   searchMatches: SearchMatch[];
   activeSearchMatchIndex: number;
+  pendingRotationByKey?: Record<string, number>;
+  pendingEditSelection?: PendingEditSelection | null;
+  onConsumePendingEditSelection?: () => void;
+  onPageDecoded?: (docId: number, pageIndex: number, version: number) => void;
   onSyncPage: (docId: number, page: number) => void;
   onSyncZoom: (docId: number, zoom: number, fitMode: DocumentTab["fitMode"]) => void;
   onSyncScroll: (docId: number, offset: ScrollOffset) => void;
@@ -147,6 +154,10 @@ export const DocumentViewport = memo(function DocumentViewport({
   editItalic,
   searchMatches,
   activeSearchMatchIndex,
+  pendingRotationByKey,
+  pendingEditSelection,
+  onConsumePendingEditSelection,
+  onPageDecoded,
   onSyncPage,
   onSyncZoom,
   onSyncScroll,
@@ -185,6 +196,7 @@ export const DocumentViewport = memo(function DocumentViewport({
   // `displayZoom` drives CSS layout immediately at 60fps; `renderZoom` only changes
   // after zooming settles so PDFium is never hit while a gesture is in motion.
   const displayZoom = tab.zoom;
+  const deferredEditMode = useDeferredValue(tab.editMode);
   const renderZoom = useDebouncedValue(displayZoom, RENDER_ZOOM_DEBOUNCE_MS);
   const renderScalePercent = useMemo(
     () => scalePercentForRender(renderZoom, Math.max(1, dpr)),
@@ -272,6 +284,7 @@ export const DocumentViewport = memo(function DocumentViewport({
                 vpH,
                 ax,
                 ay,
+                effectiveTwoPage,
               )
             : anchoredSingleScroll(
                 tab.pages[Math.min(tab.currentPage, tab.pages.length - 1)],
@@ -289,7 +302,7 @@ export const DocumentViewport = memo(function DocumentViewport({
       prevZoomRef.current = clampedZoom;
       onSyncZoom(tab.docId, clampedZoom, fitMode);
     },
-    [tab.currentPage, tab.docId, tab.pages, tab.viewMode, onSyncScroll, onSyncZoom],
+    [tab.currentPage, tab.docId, tab.pages, tab.viewMode, effectiveTwoPage, onSyncScroll, onSyncZoom],
   );
 
   const applyAnchoredZoomRef = useRef(applyAnchoredZoom);
@@ -530,10 +543,19 @@ export const DocumentViewport = memo(function DocumentViewport({
     });
   }, [tab.docId, tab.viewMode, tab.currentPage, continuousLayout, onSyncPage, onSyncScroll]);
 
+  const handleScrollRef = useRef(handleScroll);
+  handleScrollRef.current = handleScroll;
+
   useEffect(() => {
+    const node = scrollerRef.current;
+    if (!node) return;
+    const onScroll = () => handleScrollRef.current();
+    node.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      node.removeEventListener("scroll", onScroll);
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
       }
     };
   }, []);
@@ -557,7 +579,6 @@ export const DocumentViewport = memo(function DocumentViewport({
     return (
       <div
         ref={scrollerRef}
-        onScroll={handleScroll}
         className="print-viewport quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
       >
         <div
@@ -565,12 +586,14 @@ export const DocumentViewport = memo(function DocumentViewport({
           className="relative"
         >
           <PageCanvas
+            key={`${tab.docId}-${pageIndex}`}
             docId={tab.docId}
             pageIndex={pageIndex}
             page={page}
             pageVersion={tab.pageVersions[pageIndex] ?? 0}
+            pendingRotationDeg={pendingRotationByKey?.[`${tab.docId}:${pageIndex}`] ?? 0}
             zoom={displayZoom}
-            editMode={tab.editMode}
+            editMode={deferredEditMode}
             editTool={editTool}
             editColorId={editColorId}
             customColorHex={customColorHex}
@@ -580,8 +603,11 @@ export const DocumentViewport = memo(function DocumentViewport({
             editItalic={editItalic}
             printMode={printMode}
             pageText={pageTextByKey[`${tab.docId}:${pageIndex}`]}
-            annotations={pageAnnotationsByKey[`${tab.docId}:${pageIndex}`] ?? []}
+            annotations={pageAnnotationsByKey[`${tab.docId}:${pageIndex}`] ?? EMPTY_ANNOTATIONS}
             activeSpanKey={activeSpanKey}
+            pendingEditSelection={pendingEditSelection}
+            onConsumePendingEditSelection={onConsumePendingEditSelection}
+            onPageDecoded={onPageDecoded}
             searchMatches={searchMatches}
             activeSearchMatchIndex={activeSearchMatchIndex}
             x={x}
@@ -591,6 +617,7 @@ export const DocumentViewport = memo(function DocumentViewport({
             scalePercent={renderScalePercent}
             targetWidthPx={targetWidthPx}
             eager
+            prefetch
             rootRef={scrollerRef}
             onRequestTextMap={onRequestTextMap}
             onRequestPageAnnotations={onRequestPageAnnotations}
@@ -617,7 +644,6 @@ export const DocumentViewport = memo(function DocumentViewport({
   return (
     <div
       ref={scrollerRef}
-      onScroll={handleScroll}
       className="print-viewport quiet-scroll relative flex-1 overflow-auto bg-canvas [touch-action:pan-x_pan-y]"
     >
       <div
@@ -638,8 +664,9 @@ export const DocumentViewport = memo(function DocumentViewport({
               pageIndex={slot.pageIndex}
               page={page}
               pageVersion={tab.pageVersions[slot.pageIndex] ?? 0}
+              pendingRotationDeg={pendingRotationByKey?.[`${tab.docId}:${slot.pageIndex}`] ?? 0}
               zoom={displayZoom}
-              editMode={tab.editMode}
+              editMode={deferredEditMode}
               editTool={editTool}
               editColorId={editColorId}
               customColorHex={customColorHex}
@@ -649,8 +676,11 @@ export const DocumentViewport = memo(function DocumentViewport({
               editItalic={editItalic}
               printMode={printMode}
               pageText={pageTextByKey[`${tab.docId}:${slot.pageIndex}`]}
-              annotations={pageAnnotationsByKey[`${tab.docId}:${slot.pageIndex}`] ?? []}
+              annotations={pageAnnotationsByKey[`${tab.docId}:${slot.pageIndex}`] ?? EMPTY_ANNOTATIONS}
               activeSpanKey={activeSpanKey}
+              pendingEditSelection={pendingEditSelection}
+              onConsumePendingEditSelection={onConsumePendingEditSelection}
+              onPageDecoded={onPageDecoded}
               searchMatches={searchMatches}
               activeSearchMatchIndex={activeSearchMatchIndex}
               x={Math.round(slot.x)}
@@ -659,7 +689,8 @@ export const DocumentViewport = memo(function DocumentViewport({
               height={Math.round(slot.height)}
               scalePercent={renderScalePercent}
               targetWidthPx={targetWidthPx}
-              eager={printMode || slot.pageIndex === tab.currentPage}
+              eager={printMode}
+              prefetch={printMode || Math.abs(slot.pageIndex - tab.currentPage) <= 1}
               rootRef={scrollerRef}
               onRequestTextMap={onRequestTextMap}
               onRequestPageAnnotations={onRequestPageAnnotations}
@@ -690,6 +721,7 @@ interface PageCanvasProps {
   pageIndex: number;
   page: PageInfo;
   pageVersion: number;
+  pendingRotationDeg: number;
   zoom: number;
   editMode: boolean;
   editTool: EditTool;
@@ -703,6 +735,9 @@ interface PageCanvasProps {
   pageText: PageTextMap | undefined;
   annotations: PageAnnotation[];
   activeSpanKey: string | null;
+  pendingEditSelection?: PendingEditSelection | null;
+  onConsumePendingEditSelection?: () => void;
+  onPageDecoded?: (docId: number, pageIndex: number, version: number) => void;
   searchMatches: SearchMatch[];
   activeSearchMatchIndex: number;
   x: number;
@@ -712,6 +747,7 @@ interface PageCanvasProps {
   scalePercent: number;
   targetWidthPx: number;
   eager: boolean;
+  prefetch: boolean;
   rootRef: React.RefObject<HTMLDivElement | null>;
   onRequestTextMap: (docId: number, pageIndex: number, version: number) => void | (() => void);
   onRequestPageAnnotations: (docId: number, pageIndex: number, version: number) => void | (() => void);
@@ -772,6 +808,7 @@ const PageCanvas = memo(function PageCanvas({
   pageIndex,
   page,
   pageVersion,
+  pendingRotationDeg,
   zoom,
   editMode,
   editTool,
@@ -785,6 +822,9 @@ const PageCanvas = memo(function PageCanvas({
   pageText,
   annotations,
   activeSpanKey,
+  pendingEditSelection,
+  onConsumePendingEditSelection,
+  onPageDecoded,
   searchMatches,
   activeSearchMatchIndex,
   x,
@@ -794,6 +834,7 @@ const PageCanvas = memo(function PageCanvas({
   scalePercent,
   targetWidthPx,
   eager,
+  prefetch,
   rootRef,
   onRequestTextMap,
   onRequestPageAnnotations,
@@ -813,7 +854,7 @@ const PageCanvas = memo(function PageCanvas({
   onRemoveAnnotation,
 }: PageCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const [inView, setInView] = useState(eager);
+  const [inView, setInView] = useState(prefetch);
   const [onScreen, setOnScreen] = useState(eager);
   const [layersReady, setLayersReady] = useState(false);
   const [displayedUrl, setDisplayedUrl] = useState<string | null>(null);
@@ -827,7 +868,8 @@ const PageCanvas = memo(function PageCanvas({
       (entries) => {
         setInView(entries.some((entry) => entry.isIntersecting));
       },
-      { root: rootRef.current, rootMargin: "800px 0px" },
+      // Keep at least one viewport of overscan above and below so adjacent pages stay decoded.
+      { root: rootRef.current, rootMargin: "100% 0px" },
     );
     observer.observe(node);
     return () => observer.disconnect();
@@ -836,7 +878,7 @@ const PageCanvas = memo(function PageCanvas({
   useEffect(() => {
     const node = hostRef.current;
     if (!node) return;
-    // Layers only query text/annotations for pages actually on screen, not prefetch margin.
+    // Layers only query text/annotations and mount Edit Mode overlays for pages actually on screen.
     const observer = new IntersectionObserver(
       (entries) => {
         setOnScreen(entries.some((entry) => entry.isIntersecting));
@@ -855,43 +897,55 @@ const PageCanvas = memo(function PageCanvas({
   }, [docId, pageIndex, onScreen, eager, printMode]);
 
   const targetUrl =
-    inView || eager
+    inView || prefetch
       ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx, pageVersion)
       : null;
 
   useEffect(() => {
     if (!targetUrl || targetUrl === displayedUrl) return;
+    let cancelled = false;
     const generation = loadGenerationRef.current + 1;
     loadGenerationRef.current = generation;
     setFailed(false);
     // Fail cleanly instead of hanging on "Rendering page…" if the bitmap request never settles.
     const timeoutId = window.setTimeout(() => {
-      if (loadGenerationRef.current !== generation) return;
+      if (cancelled || loadGenerationRef.current !== generation) return;
       loadGenerationRef.current += 1;
       setFailed(true);
     }, PAGE_LOAD_TIMEOUT_MS);
     const loader = new Image();
     loader.decoding = "async";
-    loader.onload = () => {
+    const commit = () => {
+      if (cancelled || loadGenerationRef.current !== generation) return;
       window.clearTimeout(timeoutId);
-      // Ignore stale responses so an older zoom level can never replace a newer bitmap.
-      if (loadGenerationRef.current !== generation) return;
       setDisplayedUrl(targetUrl);
       setFailed(false);
+      onPageDecoded?.(docId, pageIndex, pageVersion);
+    };
+    loader.onload = () => {
+      // Ignore stale responses so an older zoom level can never replace a newer bitmap.
+      if (cancelled || loadGenerationRef.current !== generation) return;
+      // Decode off-screen before swapping so WebView2 never flashes a blank/black frame.
+      if (typeof loader.decode === "function") {
+        loader.decode().then(commit, commit);
+      } else {
+        commit();
+      }
     };
     loader.onerror = () => {
+      if (cancelled || loadGenerationRef.current !== generation) return;
       window.clearTimeout(timeoutId);
-      if (loadGenerationRef.current !== generation) return;
       setFailed(true);
     };
     loader.src = targetUrl;
     return () => {
+      cancelled = true;
       window.clearTimeout(timeoutId);
       if (loadGenerationRef.current === generation) {
         loadGenerationRef.current += 1;
       }
     };
-  }, [targetUrl, displayedUrl]);
+  }, [targetUrl, displayedUrl, docId, pageIndex, pageVersion, onPageDecoded]);
 
   return (
     <div
@@ -902,20 +956,31 @@ const PageCanvas = memo(function PageCanvas({
         width,
         height,
       }}
-      className="print-page absolute flex items-center justify-center bg-page shadow-paper ring-1 ring-border-page"
+      className="print-page absolute bg-page shadow-paper ring-1 ring-border-page"
     >
-      {displayedUrl ? (
-        <img
-          src={displayedUrl}
-          alt={`Page ${pageIndex + 1}`}
-          draggable={false}
-          className="animate-page-reveal h-full w-full select-none object-contain"
-        />
-      ) : (
-        <span className="text-[13px] text-muted">
-          {failed ? `Page ${pageIndex + 1} could not be rendered` : `Rendering page ${pageIndex + 1}…`}
-        </span>
-      )}
+      {/* Isolate the rasterized page bitmap and paper backing without clipping overlays/popovers. */}
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden bg-page [contain:layout_paint] [transform:translateZ(0)]">
+        {displayedUrl ? (
+          <img
+            src={displayedUrl}
+            alt={`Page ${pageIndex + 1}`}
+            draggable={false}
+            style={
+              pendingRotationDeg !== 0
+                ? { transform: `rotate(${pendingRotationDeg}deg)` }
+                : undefined
+            }
+            className={[
+              "h-full w-full select-none object-contain",
+              pendingRotationDeg !== 0 ? "transition-transform duration-150" : "",
+            ].join(" ")}
+          />
+        ) : (
+          <span className="text-[13px] text-muted">
+            {failed ? `Page ${pageIndex + 1} could not be rendered` : `Rendering page ${pageIndex + 1}…`}
+          </span>
+        )}
+      </div>
       {!printMode && searchMatches.length > 0 && (
         <div className="pointer-events-none absolute inset-0" aria-hidden="true">
           {searchMatches.map((match) => {
@@ -962,6 +1027,8 @@ const PageCanvas = memo(function PageCanvas({
           pageText={pageText}
           annotations={annotations}
           activeSpanKey={activeSpanKey}
+          pendingEditSelection={pendingEditSelection}
+          onConsumePendingEditSelection={onConsumePendingEditSelection}
           onPickCustomColor={onPickCustomColor}
           onRequestTextMap={onRequestTextMap}
           onRequestPageAnnotations={onRequestPageAnnotations}

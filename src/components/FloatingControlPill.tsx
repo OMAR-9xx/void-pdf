@@ -10,6 +10,7 @@ import {
   Pencil,
   Plus,
   Redo2,
+  RotateCw,
   Save,
   Strikethrough,
   Type,
@@ -36,6 +37,7 @@ export const MIN_FONT_SIZE_PT = 6;
 export const MAX_FONT_SIZE_PT = 144;
 
 interface FloatingControlPillProps {
+  docId: number;
   pageCount: number;
   currentPage: number;
   zoom: number;
@@ -69,12 +71,14 @@ interface FloatingControlPillProps {
   onChangeEditFontSize: (size: number) => void;
   onToggleEditBold: () => void;
   onToggleEditItalic: () => void;
+  onRotatePage: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
 }
 
 export const FloatingControlPill = memo(function FloatingControlPill({
+  docId,
   pageCount,
   currentPage,
   zoom,
@@ -108,12 +112,17 @@ export const FloatingControlPill = memo(function FloatingControlPill({
   onChangeEditFontSize,
   onToggleEditBold,
   onToggleEditItalic,
+  onRotatePage,
   onUndo,
   onRedo,
   onSave,
 }: FloatingControlPillProps) {
   const [editingPage, setEditingPage] = useState(false);
   const [pageDraft, setPageDraft] = useState(String(currentPage + 1));
+  useEffect(() => {
+    setEditingPage(false);
+    setMenuOpen(false);
+  }, [docId]);
   // Local draft so typing "1" then "0" never clamps mid-keystroke (the old
   // controlled number input snapped "10" to 6 on the first keystroke).
   const [sizeDraft, setSizeDraft] = useState(String(editFontSize));
@@ -458,6 +467,7 @@ export const FloatingControlPill = memo(function FloatingControlPill({
       </PillIconButton>
 
       <ZoomMenu
+        resetKey={docId}
         zoom={zoom}
         fitMode={fitMode}
         viewLayout={viewLayout}
@@ -502,6 +512,12 @@ export const FloatingControlPill = memo(function FloatingControlPill({
         ) : (
           <File size={13.5} strokeWidth={1.6} aria-hidden="true" />
         )}
+      </PillIconButton>
+      <PillIconButton
+        title="Rotate page 90° CW"
+        onClick={onRotatePage}
+      >
+        <RotateCw size={13.5} strokeWidth={1.6} aria-hidden="true" />
       </PillIconButton>
 
       <PillDivider />
