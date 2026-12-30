@@ -4,6 +4,7 @@
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::AppError;
 
@@ -22,52 +23,188 @@ pub struct PageStreamPatch {
     pub after_content: Vec<u8>,
 }
 
+fn push_direct_winansi(ch: char, out: &mut Vec<u8>) -> bool {
+    let byte = match ch {
+        '\u{0000}'..='\u{007F}' => ch as u8,
+        '\u{00A0}'..='\u{00FF}' => ch as u8,
+        '€' => 0x80,
+        '‚' => 0x82,
+        'ƒ' => 0x83,
+        '„' => 0x84,
+        '…' => 0x85,
+        '†' => 0x86,
+        '‡' => 0x87,
+        'ˆ' => 0x88,
+        '‰' => 0x89,
+        'Š' => 0x8A,
+        '‹' => 0x8B,
+        'Œ' => 0x8C,
+        'Ž' => 0x8E,
+        '‘' => 0x91,
+        '’' => 0x92,
+        '“' => 0x93,
+        '”' => 0x94,
+        '•' => 0x95,
+        '–' => 0x96,
+        '—' => 0x97,
+        '˜' => 0x98,
+        '™' => 0x99,
+        'š' => 0x9A,
+        '›' => 0x9B,
+        'œ' => 0x9C,
+        'ž' => 0x9E,
+        'Ÿ' => 0x9F,
+        _ => return false,
+    };
+    out.push(byte);
+    true
+}
+
+/// Maps Unicode aliases and common math/typographic glyphs to WinAnsi/ASCII
+/// approximations so editing one character does not fail on untouched extracted text.
+fn push_winansi_alias(ch: char, out: &mut Vec<u8>) -> bool {
+    let bytes: &[u8] = match ch {
+        // Zero-width characters sometimes injected by PDF text extractors.
+        '\u{200B}'
+        | '\u{200C}'
+        | '\u{200D}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{2060}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}' => b"",
+        // Hyphen / dash / minus variants that lack a direct CP1252 entry.
+        '\u{2010}' | '\u{2011}' | '\u{2212}' => b"-",
+        '\u{2012}' => b"\x96",
+        '\u{2015}' | '\u{2E3A}' | '\u{2E3B}' => b"\x97",
+        // Quotation, prime and slash variants.
+        '\u{201B}' => b"\x91",
+        '\u{201F}' => b"\x93",
+        '\u{2032}' | '\u{2035}' => b"'",
+        '\u{2044}' | '\u{2215}' => b"/",
+        '\u{210F}' => b"h",
+        // Common mathematical relations and operators (WinAnsi has no glyph).
+        '\u{2264}' | '\u{2266}' | '\u{2A7D}' => b"<=",
+        '\u{2265}' | '\u{2267}' | '\u{2A7E}' => b">=",
+        '\u{2260}' => b"!=",
+        '\u{2243}' | '\u{2245}' | '\u{2248}' | '\u{224A}' => b"~",
+        '\u{2261}' | '\u{2263}' => b"=",
+        '\u{221E}' => b"inf",
+        '\u{2200}' => b"all",
+        '\u{2202}' => b"d",
+        '\u{2205}' => b"empty",
+        '\u{2206}' | '\u{0394}' => b"D",
+        '\u{2207}' => b"nabla",
+        '\u{2208}' => b"in",
+        '\u{2209}' => b"notin",
+        '\u{220F}' => b"prod",
+        '\u{2211}' => b"sum",
+        '\u{2217}' | '\u{22C6}' => b"*",
+        '\u{2219}' => b"\x95",
+        '\u{221A}' => b"sqrt",
+        '\u{2227}' => b"^",
+        '\u{2228}' => b"v",
+        '\u{2229}' => b"n",
+        '\u{222A}' => b"U",
+        '\u{222B}' => b"int",
+        '\u{22C5}' => b"\xB7",
+        // Arrows.
+        '\u{2190}' | '\u{21D0}' => b"<-",
+        '\u{2191}' => b"^",
+        '\u{2192}' | '\u{21D2}' => b"->",
+        '\u{2193}' => b"v",
+        '\u{2194}' | '\u{21D4}' => b"<->",
+        // Greek letters commonly present in math PDFs.
+        '\u{0391}' => b"A",
+        '\u{0392}' => b"B",
+        '\u{0393}' => b"G",
+        '\u{0395}' => b"E",
+        '\u{0396}' => b"Z",
+        '\u{0397}' => b"H",
+        '\u{0398}' => b"Th",
+        '\u{0399}' => b"I",
+        '\u{039A}' => b"K",
+        '\u{039B}' => b"L",
+        '\u{039C}' => b"M",
+        '\u{039D}' => b"N",
+        '\u{039E}' => b"X",
+        '\u{039F}' => b"O",
+        '\u{03A0}' => b"P",
+        '\u{03A1}' => b"R",
+        '\u{03A3}' => b"S",
+        '\u{03A4}' => b"T",
+        '\u{03A5}' => b"Y",
+        '\u{03A6}' => b"Ph",
+        '\u{03A7}' => b"Ch",
+        '\u{03A8}' => b"Ps",
+        '\u{03A9}' => b"O",
+        '\u{03B1}' => b"a",
+        '\u{03B2}' => b"b",
+        '\u{03B3}' => b"g",
+        '\u{03B4}' => b"d",
+        '\u{03B5}' => b"e",
+        '\u{03B6}' => b"z",
+        '\u{03B7}' => b"h",
+        '\u{03B8}' => b"th",
+        '\u{03B9}' => b"i",
+        '\u{03BA}' => b"k",
+        '\u{03BB}' => b"l",
+        '\u{03BC}' => b"\xB5",
+        '\u{03BD}' => b"n",
+        '\u{03BE}' => b"x",
+        '\u{03BF}' => b"o",
+        '\u{03C0}' => b"p",
+        '\u{03C1}' => b"r",
+        '\u{03C2}' | '\u{03C3}' => b"s",
+        '\u{03C4}' => b"t",
+        '\u{03C5}' => b"u",
+        '\u{03C6}' => b"ph",
+        '\u{03C7}' => b"ch",
+        '\u{03C8}' => b"ps",
+        '\u{03C9}' => b"w",
+        _ => return false,
+    };
+    out.extend_from_slice(bytes);
+    true
+}
+
+fn push_encoded_scalar(ch: char, out: &mut Vec<u8>) -> bool {
+    push_direct_winansi(ch, out) || push_winansi_alias(ch, out)
+}
+
 /// Encodes `text` using Windows-1252 (PDF `WinAnsiEncoding`).
 ///
 /// Empty strings encode cleanly to `vec![]` so spans can be deleted in place.
-/// Rejects any character that cannot be represented in Windows-1252 instead of
-/// silently dropping or corrupting glyphs.
+/// Unicode compatibility forms (ligatures, fullwidth, superscripts, fractions,
+/// accents) and common typographic/math aliases are normalized to their WinAnsi
+/// or closest ASCII equivalent; truly unrepresentable scripts are rejected.
 pub fn encode_winansi(text: &str) -> Result<Vec<u8>, AppError> {
     let mut out = Vec::with_capacity(text.len());
-    for ch in text.chars() {
-        let byte = match ch {
-            '\u{0000}'..='\u{007F}' => ch as u8,
-            '\u{00A0}'..='\u{00FF}' => ch as u8,
-            '€' => 0x80,
-            '‚' => 0x82,
-            'ƒ' => 0x83,
-            '„' => 0x84,
-            '…' => 0x85,
-            '†' => 0x86,
-            '‡' => 0x87,
-            'ˆ' => 0x88,
-            '‰' => 0x89,
-            'Š' => 0x8A,
-            '‹' => 0x8B,
-            'Œ' => 0x8C,
-            'Ž' => 0x8E,
-            '‘' => 0x91,
-            '’' => 0x92,
-            '“' => 0x93,
-            '”' => 0x94,
-            '•' => 0x95,
-            '–' => 0x96,
-            '—' => 0x97,
-            '˜' => 0x98,
-            '™' => 0x99,
-            'š' => 0x9A,
-            '›' => 0x9B,
-            'œ' => 0x9C,
-            'ž' => 0x9E,
-            'Ÿ' => 0x9F,
-            _ => {
-                return Err(AppError::InvalidInput(format!(
-                    "character {ch:?} (U+{:04X}) is not supported by WinAnsi encoding",
-                    ch as u32
-                )));
+    // Compose decomposed accents (e + U+0301 -> é) without altering NBSP/CP1252 glyphs.
+    let composed: String = text.nfc().collect();
+    for ch in composed.chars() {
+        if push_encoded_scalar(ch, &mut out) {
+            continue;
+        }
+        let normalized: Vec<char> = ch.nfkc().collect();
+        if !normalized.is_empty() && normalized != [ch] {
+            let start_len = out.len();
+            let mut ok = true;
+            for nch in normalized {
+                if !push_encoded_scalar(nch, &mut out) {
+                    ok = false;
+                    break;
+                }
             }
-        };
-        out.push(byte);
+            if ok {
+                continue;
+            }
+            out.truncate(start_len);
+        }
+        return Err(AppError::InvalidInput(format!(
+            "character {ch:?} (U+{:04X}) is not supported by WinAnsi encoding",
+            ch as u32
+        )));
     }
     Ok(out)
 }
@@ -836,8 +973,32 @@ mod tests {
             encode_winansi("€–—“”’é")?,
             &[0x80, 0x96, 0x97, 0x93, 0x94, 0x92, 0xE9]
         );
+        assert_eq!(
+            encode_winansi("k − j\u{2010}\u{2011}\u{2012}\u{2015}")?,
+            &[0x6B, 0x20, 0x2D, 0x20, 0x6A, 0x2D, 0x2D, 0x96, 0x97]
+        );
         assert!(encode_winansi("😀").is_err());
         assert!(encode_winansi("日本語").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn winansi_encoder_normalizes_unicode_aliases_and_compatibility_forms() -> TestResult {
+        // Ligatures, fullwidth forms, superscripts/subscripts, fractions and decomposed accents.
+        assert_eq!(
+            encode_winansi("ﬁ ﬂ ﬀ ﬃ ﬄ ﬆ ＡＢＣ１２３ ⁴₂ ⅓ ① e\u{0301}")?,
+            b"fi fl ff ffi ffl st ABC123 42 1/3 1 \xE9"
+        );
+        // Typographic spaces and zero-width extractor artifacts.
+        assert_eq!(
+            encode_winansi("a\u{2009}b\u{202F}c\u{200B}d\u{FEFF}e")?,
+            b"a b cde"
+        );
+        // Quotes/primes, relation operators, set/arrow/Greek fallbacks.
+        assert_eq!(
+            encode_winansi("x ≤ y ≥ z ≠ w ≈ v ′″ x\u{2264}\u{2265}\u{2192} α")?,
+            b"x <= y >= z != w ~ v ''' x<=>=-> a"
+        );
         Ok(())
     }
 

@@ -3851,6 +3851,7 @@ dependencies = [
  "png",
  "serde",
  "thiserror 2.0.24",
+ "unicode-normalization",
 ]
 
 [[package]]

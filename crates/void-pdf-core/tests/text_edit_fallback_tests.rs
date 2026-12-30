@@ -879,6 +879,91 @@ fn build_unicode_doc() -> TestResult<Vec<u8>> {
     Ok(bytes)
 }
 
+fn build_unicode_minus_doc(base_font: &str) -> TestResult<Vec<u8>> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let cmap = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\nbegincmap\n\
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n\
+1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+2 beginbfchar\n<2D> <2212>\n<80> <2264>\nendbfchar\n\
+endcmap CMapName currentdict /CMap defineresource pop end end\n"
+        .to_vec();
+    let cmap_id = doc.add_object(Stream::new(Dictionary::new(), cmap));
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => base_font,
+        "Encoding" => "WinAnsiEncoding",
+        "ToUnicode" => cmap_id,
+    });
+    let stream = b"BT /F1 16 Tf 72 700 Td (k - j \x80 2) Tj ET".to_vec();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), stream));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[test]
+fn editing_number_in_line_with_extracted_unicode_symbols_maps_to_winansi() -> TestResult {
+    if !pdfium_available()? {
+        return Ok(());
+    }
+    let _pdfium_guard = pdfium_test_lock();
+    let worker = RenderWorker::spawn()?;
+
+    // Direct WinAnsi font plus a subsetted font routed through Cover & Replace fallback.
+    for (doc_id, base_font, expected_symbols) in [
+        (1u64, "Helvetica", "k − j <= 3"),
+        (2, "ABCDEF+Helvetica", "k - j <= 3"),
+    ] {
+        worker.open_document_bytes(doc_id, build_unicode_minus_doc(base_font)?)?;
+        let span = worker
+            .extract_page_text(doc_id, 0)?
+            .spans
+            .into_iter()
+            .find(|s| s.text.contains("≤ 2"))
+            .ok_or("missing unicode symbol span")?;
+        assert_eq!(span.text, "k − j ≤ 2");
+
+        let edit = worker.edit_text_span_styled(doc_id, 0, span.id, "k − j ≤ 3", None)?;
+        assert!(
+            edit.page_text
+                .spans
+                .iter()
+                .any(|s| s.text == expected_symbols),
+            "missing edited span after {base_font}: {:?}",
+            edit.page_text
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 fn edit_unicode_selection(
     worker: &RenderWorker,
     doc_id: u64,

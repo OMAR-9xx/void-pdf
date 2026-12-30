@@ -235,14 +235,36 @@ function clonePageMap(map: PageTextMap): PageTextMap {
   };
 }
 
+// Mirrors `encode_winansi` in crates/void-pdf-core/src/text_edit/mutate.rs.
+const WINANSI_CP1252_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+const WINANSI_UNICODE_ALIASES = new Set([
+  "\u200B", "\u200C", "\u200D", "\u200E", "\u200F", "\u2060", "\uFEFF",
+  "\u2010", "\u2011", "\u2012", "\u2015", "\u201B", "\u201F", "\u2E3A", "\u2E3B",
+  "\u2032", "\u2035", "\u2044", "\u210F", "\u2212", "\u2215",
+  "\u2190", "\u2191", "\u2192", "\u2193", "\u2194", "\u21D0", "\u21D2", "\u21D4",
+  "\u2200", "\u2202", "\u2205", "\u2206", "\u2207", "\u2208", "\u2209", "\u220F",
+  "\u2211", "\u2217", "\u2219", "\u221A", "\u221E", "\u2227", "\u2228", "\u2229",
+  "\u222A", "\u222B", "\u2243", "\u2245", "\u2248", "\u224A", "\u2260", "\u2261",
+  "\u2263", "\u2264", "\u2265", "\u2266", "\u2267", "\u22C5", "\u22C6", "\u2A7D",
+  "\u2A7E",
+  "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρςστυφχψω",
+]);
+
+function isWinAnsiEncodableChar(ch: string): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code <= 0xff || (code >= 0xfe00 && code <= 0xfe0f)) return true;
+  return WINANSI_CP1252_EXTRA.includes(ch) || WINANSI_UNICODE_ALIASES.has(ch);
+}
+
 function assertWinAnsi(text: string): void {
-  for (const ch of text) {
+  for (const ch of text.normalize("NFC")) {
+    if (isWinAnsiEncodableChar(ch)) continue;
+    const nfkc = ch.normalize("NFKC");
+    if (nfkc !== ch && [...nfkc].every(isWinAnsiEncodableChar)) continue;
     const code = ch.codePointAt(0) ?? 0;
-    if (code > 0xff && !"€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".includes(ch)) {
-      throw new Error(
-        `Invalid input: character '${ch}' (U+${code.toString(16).toUpperCase().padStart(4, "0")}) is not supported by WinAnsi encoding`,
-      );
-    }
+    throw new Error(
+      `Invalid input: character '${ch}' (U+${code.toString(16).toUpperCase().padStart(4, "0")}) is not supported by WinAnsi encoding`,
+    );
   }
 }
 
