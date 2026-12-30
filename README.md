@@ -94,12 +94,12 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/OMAR-9xx
 
 | Installer | Best For |
 |---|---|
-| `Void PDF_1.0.2_x64-setup.exe` (~6.3 MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
-| `Void PDF_1.0.2_x64_en-US.msi` (~9.3 MB) | Enterprise / MSI deployment |
+| [Windows Installer (`.exe`, NSIS)](https://github.com/OMAR-9xx/void-pdf/releases/latest) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
+| [Windows Installer (`.msi`)](https://github.com/OMAR-9xx/void-pdf/releases/latest) | Enterprise / MSI deployment |
 
 `pdfium.dll` is bundled inside the installer—no extra runtimes or dependencies required.
 
-> **Windows SmartScreen notice:** Because v1.0.0 is an independent open-source build without a paid code-signing certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**, or verify by building from source below.
+> **Windows SmartScreen notice:** Because Void PDF is an independent open-source build without a paid code-signing certificate, Windows Defender SmartScreen may show *"Windows protected your PC"* on first run. Click **More info → Run anyway**, or verify by building from source below.
 
 ---
 
