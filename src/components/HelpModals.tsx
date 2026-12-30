@@ -4,8 +4,7 @@ import appLogo from "../assets/logo.png";
 import { isTauriRuntime } from "../hooks/usePdfCommands";
 import type { ThemeMode } from "../state/types";
 import { ModalShell } from "./ModalShell";
-
-const APP_VERSION = "1.0.3";
+import { version as APP_VERSION } from "../../package.json";
 const REPO_ISSUES_URL = "https://github.com/OMAR-9xx/void-pdf/issues/new";
 
 const SHORTCUT_LIST: { keys: string; label: string }[] = [
