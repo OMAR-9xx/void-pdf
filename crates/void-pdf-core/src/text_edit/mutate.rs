@@ -941,6 +941,7 @@ mod tests {
             page_index: 0,
             text: "Old".to_string(),
             bbox: PdfRect::new(10.0, 10.0, 50.0, 22.0),
+            baseline_y: None,
             font: FontInfo {
                 resource_name: Some("/F1".to_string()),
                 base_font: base_font.to_string(),

@@ -21,7 +21,7 @@ Thumbs.db
 /test-results/
 /playwright-report/
 opencode.json
-/e2e/
+/e2e/artifacts/
 .opencode/
 /scripts/
 # Temporary launch media

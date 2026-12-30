@@ -14,8 +14,9 @@ use pdfium_render::prelude::{
 use crate::error::AppError;
 
 use super::model::{
-    Editability, FontInfo, PageTextMap, PdfRect, TextSpan, TextSpanId, classify_font_match,
-    detect_font_style_from_name, is_subset_font_name, standard_14_base_font,
+    Editability, FontInfo, PageTextMap, PdfRect, TextSpan, TextSpanId, baseline_tolerance,
+    classify_font_match, detect_font_style_from_name, is_subset_font_name,
+    standard_14_base_font,
 };
 
 /// Bit 3 (1-based) in PDF `/FontDescriptor` `/Flags` indicates a symbolic font.
@@ -72,6 +73,7 @@ struct PdfiumTextEntry {
     object_index: usize,
     text: String,
     bbox: PdfRect,
+    baseline_y: f32,
     base_font: String,
     size_pt: f32,
     is_embedded: Option<bool>,
@@ -178,6 +180,7 @@ pub fn extract_page_text(
             page_index,
             text: entry.text,
             bbox: entry.bbox,
+            baseline_y: Some(entry.baseline_y),
             font,
             editability,
             is_ocr,
@@ -231,6 +234,9 @@ pub fn group_line_spans(spans: Vec<TextSpan>) -> Vec<TextSpan> {
             prev.bbox.right.max(next.bbox.right),
             prev.bbox.top.max(next.bbox.top),
         );
+        if prev.baseline_y.is_none() {
+            prev.baseline_y = next.baseline_y;
+        }
         // Any merged multi-span line routes through Cover & Replace over the union bbox.
         prev.is_merged_line = true;
         if matches!(prev.editability, Editability::Unsupported { .. })
@@ -255,15 +261,7 @@ fn mergeable_line_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
     if (prev.font.size_pt - next.font.size_pt).abs() > 0.15 * size {
         return None;
     }
-    let max_h = prev.bbox.height().max(next.bbox.height()).max(size);
-    let cy_prev = (prev.bbox.bottom + prev.bbox.top) * 0.5;
-    let cy_next = (next.bbox.bottom + next.bbox.top) * 0.5;
-    let vertical_overlap =
-        prev.bbox.top.min(next.bbox.top) - prev.bbox.bottom.max(next.bbox.bottom);
-    let min_h = prev.bbox.height().min(next.bbox.height());
-    let same_line = (cy_prev - cy_next).abs() <= 0.6 * max_h
-        || (vertical_overlap > 0.0 && vertical_overlap >= 0.5 * min_h);
-    if !same_line {
+    if !same_visual_line(prev, next) {
         return None;
     }
     let gap = next.bbox.left - prev.bbox.right;
@@ -307,7 +305,27 @@ fn push_merged_span(spans: &mut Vec<TextSpan>, next: TextSpan) {
         prev.bbox.right.max(next.bbox.right),
         prev.bbox.top.max(next.bbox.top),
     );
+    if prev.baseline_y.is_none() {
+        prev.baseline_y = next.baseline_y;
+    }
     prev.is_merged_line = true;
+}
+
+/// True when both spans sit on the same visual line. Prefers the PDFium character
+/// baseline (stable across glyphs) and falls back to bbox geometry when unavailable.
+fn same_visual_line(prev: &TextSpan, next: &TextSpan) -> bool {
+    if let (Some(a), Some(b)) = (prev.baseline_y, next.baseline_y) {
+        return (a - b).abs() <= baseline_tolerance(prev, next);
+    }
+    let size = prev.font.size_pt.max(next.font.size_pt).max(1.0);
+    let max_h = prev.bbox.height().max(next.bbox.height()).max(size);
+    let cy_prev = (prev.bbox.bottom + prev.bbox.top) * 0.5;
+    let cy_next = (next.bbox.bottom + next.bbox.top) * 0.5;
+    let vertical_overlap =
+        prev.bbox.top.min(next.bbox.top) - prev.bbox.bottom.max(next.bbox.bottom);
+    let min_h = prev.bbox.height().min(next.bbox.height());
+    (cy_prev - cy_next).abs() <= 0.6 * max_h
+        || (vertical_overlap > 0.0 && vertical_overlap >= 0.5 * min_h)
 }
 
 /// Returns `Some(insert_space)` when `next` sits immediately to the right of `prev` on
@@ -330,15 +348,7 @@ fn mergeable_row_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
     if (prev.font.size_pt - next.font.size_pt).abs() > 0.05 * size {
         return None;
     }
-    let max_h = prev.bbox.height().max(next.bbox.height()).max(size);
-    let cy_prev = (prev.bbox.bottom + prev.bbox.top) * 0.5;
-    let cy_next = (next.bbox.bottom + next.bbox.top) * 0.5;
-    let vertical_overlap =
-        prev.bbox.top.min(next.bbox.top) - prev.bbox.bottom.max(next.bbox.bottom);
-    let min_h = prev.bbox.height().min(next.bbox.height());
-    let same_row = (cy_prev - cy_next).abs() <= 0.6 * max_h
-        || (vertical_overlap > 0.0 && vertical_overlap >= 0.5 * min_h);
-    if !same_row {
+    if !same_visual_line(prev, next) {
         return None;
     }
     let gap = next.bbox.left - prev.bbox.right;
@@ -352,6 +362,19 @@ fn mergeable_row_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
         .is_some_and(|c| c.is_whitespace())
         || next.text.chars().next().is_some_and(|c| c.is_whitespace());
     Some(gap > 0.28 * size && !boundary_has_space)
+}
+
+/// Expands Latin presentation-form ligatures (e.g. `ﬁ`, `ﬂ`) into plain letters so
+/// selection, search, and copy-paste operate on normal text.
+fn push_unicode_char(out: &mut String, c: char) {
+    match c {
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        _ => out.push(c),
+    }
 }
 
 /// Groups the page's characters into one entry per PDFium text object.
@@ -413,6 +436,11 @@ fn collect_pdfium_text_entries(
             // Line breaks are synthetic too and must not leak into the span text.
             if c == ' '
                 && let Some(entry) = current.as_mut()
+                && !entry
+                    .text
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| prev.is_whitespace())
             {
                 entry.text.push(c);
             }
@@ -434,7 +462,7 @@ fn collect_pdfium_text_entries(
         if let Some(entry) = current.as_mut()
             && entry.bbox == bbox
         {
-            entry.text.push(c);
+            push_unicode_char(&mut entry.text, c);
             continue;
         }
         if let Some(entry) = current.take() {
@@ -446,10 +474,19 @@ fn collect_pdfium_text_entries(
         let (is_embedded, is_symbolic, is_bold, is_italic) = *font_cache
             .entry(base_font.clone())
             .or_insert_with(|| inspect_pdfium_font_flags(&font));
+        let baseline_y = ch
+            .origin_y()
+            .map(|y| y.value)
+            .ok()
+            .filter(|y| y.is_finite())
+            .unwrap_or(bbox.bottom);
+        let mut text = String::new();
+        push_unicode_char(&mut text, c);
         current = Some(PdfiumTextEntry {
             object_index,
-            text: c.to_string(),
+            text,
             bbox,
+            baseline_y,
             base_font,
             size_pt: text_obj.scaled_font_size().value,
             is_embedded,
@@ -473,7 +510,10 @@ fn collect_pdfium_text_objects<'a>(
 ) {
     for object in iter {
         if let Some(text_obj) = object.as_text_object() {
-            let text = text_obj.text();
+            let mut text = String::new();
+            for c in text_obj.text().chars() {
+                push_unicode_char(&mut text, c);
+            }
             let quad = text_obj.bounds().ok();
             if let (Some(quad), false) = (quad, text.is_empty()) {
                 let bbox = PdfRect::new(
@@ -493,6 +533,7 @@ fn collect_pdfium_text_objects<'a>(
                         object_index: *next_index,
                         text,
                         bbox,
+                        baseline_y: bbox.bottom,
                         base_font,
                         size_pt: text_obj.scaled_font_size().value,
                         is_embedded,
@@ -1297,6 +1338,7 @@ mod tests {
             page_index: 0,
             text: text.to_string(),
             bbox: PdfRect::new(left, bottom, right, top),
+            baseline_y: None,
             font: FontInfo {
                 resource_name: Some("/F1".to_string()),
                 base_font: "Helvetica".to_string(),
@@ -1389,5 +1431,16 @@ mod tests {
             classify_editability(PdfPageTextRenderMode::FilledUnstroked, None, &direct),
             Editability::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn expands_latin_ligatures_to_plain_letters() {
+        let mut out = String::new();
+        for c in [
+            '\u{FB00}', '\u{FB01}', '\u{FB02}', '\u{FB03}', '\u{FB04}', 'a',
+        ] {
+            push_unicode_char(&mut out, c);
+        }
+        assert_eq!(out, "fffiflffiffla");
     }
 }

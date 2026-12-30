@@ -1,0 +1,46 @@
+%PDF-1.5
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /BCDEFG+Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Length 442 >>
+stream
+q
+0.25 0 0 -0.25 0 792 cm
+1 1 1 rg 0 0 2448 3168 re f
+0.08 0.08 0.08 rg
+BT /F2 96 Tf 1 0 0 -1 288 440 Tm (Architecture Overview) Tj ET
+0.12 0.12 0.12 rg
+BT /F1 56 Tf 1 0 0 -1 288 600 Tm (Desktop rendering checks verify color and font edits.) Tj ET
+BT /F1 56 Tf 1 0 0 -1 288 710 Tm (Subset fonts under flipped transforms remain editable.) Tj ET
+BT /F1 56 Tf 1 0 0 -1 288 820 Tm (Partial word styling preserves adjacent glyph segments.) Tj ET
+Q
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000257 00000 n 
+0000000361 00000 n 
+0000000470 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+963
+%%EOF

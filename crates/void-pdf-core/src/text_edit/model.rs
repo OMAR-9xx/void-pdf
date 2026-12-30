@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::renderer::coords::{PageGeometry, Point, ScreenRect};
 
 /// Vertical tolerance (in PDF points) used to group spans onto the same visual line.
-const LINE_TOLERANCE_PT: f32 = 2.0;
+pub(crate) const LINE_TOLERANCE_PT: f32 = 2.0;
 
 /// Deterministic identifier for an extracted text span on a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -381,6 +381,9 @@ pub struct TextSpan {
     pub page_index: usize,
     pub text: String,
     pub bbox: PdfRect,
+    /// Visual-line baseline (PDF user space); `None` falls back to `bbox.bottom`.
+    #[serde(default, skip_serializing)]
+    pub baseline_y: Option<f32>,
     pub font: FontInfo,
     pub editability: Editability,
     /// True when this span comes from Void PDF's invisible `/VoidOcr` layer.
@@ -603,29 +606,45 @@ impl PageTextMap {
     }
 }
 
+fn span_baseline(span: &TextSpan) -> f32 {
+    span.baseline_y.unwrap_or(span.bbox.bottom)
+}
+
+/// Baseline tolerance covering super/subscript offsets without reaching the next line.
+pub(crate) fn baseline_tolerance(a: &TextSpan, b: &TextSpan) -> f32 {
+    let size = a.font.size_pt.max(b.font.size_pt).max(1.0);
+    LINE_TOLERANCE_PT.max(0.5 * size)
+}
+
 fn sort_reading_order(spans: &mut [TextSpan]) {
     if spans.len() <= 1 {
         return;
     }
 
-    // First establish a strict weak ordering by baseline descending so line grouping is transitive.
+    // First establish a strict weak ordering by visual baseline descending so line grouping
+    // is transitive and independent of glyph-specific ascender/descender extents.
     spans.sort_by(|a, b| {
-        b.bbox
-            .bottom
-            .total_cmp(&a.bbox.bottom)
+        span_baseline(b)
+            .total_cmp(&span_baseline(a))
             .then_with(|| a.bbox.left.total_cmp(&b.bbox.left))
             .then_with(|| a.id.object_index.cmp(&b.id.object_index))
     });
 
-    // Then sort each visual row left-to-right.
+    // Then sort each visual row left-to-right. Compare against the previous span so a
+    // line with both a super- and subscript still clusters together.
     let mut start = 0;
     while start < spans.len() {
-        let anchor_bottom = spans[start].bbox.bottom;
         let mut end = start + 1;
-        while end < spans.len()
-            && (anchor_bottom - spans[end].bbox.bottom).abs() <= LINE_TOLERANCE_PT
-        {
-            end += 1;
+        while end < spans.len() {
+            let prev = &spans[end - 1];
+            let next = &spans[end];
+            if (span_baseline(prev) - span_baseline(next)).abs()
+                <= baseline_tolerance(prev, next)
+            {
+                end += 1;
+            } else {
+                break;
+            }
         }
         spans[start..end].sort_by(|a, b| {
             a.bbox
@@ -662,6 +681,7 @@ mod tests {
             page_index: 0,
             text: text.to_string(),
             bbox,
+            baseline_y: None,
             font: FontInfo {
                 resource_name: Some("/F1".to_string()),
                 base_font: "Helvetica".to_string(),
@@ -769,6 +789,22 @@ mod tests {
             texts,
             vec!["top-left", "top-right", "bottom-left", "bottom-right"]
         );
+    }
+
+    #[test]
+    fn reading_order_prefers_baseline_over_glyph_bbox_bottoms() {
+        let mut apostrophe = span(0, "apostrophe", PdfRect::new(20.0, 103.0, 50.0, 109.0));
+        apostrophe.baseline_y = Some(100.0);
+        let mut descender = span(1, "descender", PdfRect::new(60.0, 92.0, 90.0, 104.0));
+        descender.baseline_y = Some(100.0);
+        let mut normal = span(2, "normal", PdfRect::new(100.0, 96.0, 140.0, 108.0));
+        normal.baseline_y = Some(100.0);
+        let mut next_line = span(3, "next line", PdfRect::new(20.0, 80.0, 90.0, 92.0));
+        next_line.baseline_y = Some(86.0);
+
+        let map = PageTextMap::new(0, vec![normal, descender, apostrophe, next_line]);
+        let texts: Vec<&str> = map.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["apostrophe", "descender", "normal", "next line"]);
     }
 
     #[test]

@@ -1,0 +1,147 @@
+%PDF-1.5
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1000 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /FS 7 0 R >> >> /Contents 11 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 8 0 R /ToUnicode 9 0 R >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding 8 0 R /ToUnicode 9 0 R >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding 8 0 R /ToUnicode 9 0 R >>
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /ToUnicode 10 0 R >>
+endobj
+8 0 obj
+<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /fi /fl ] >>
+endobj
+9 0 obj
+<< /Length 410 >>
+stream
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /VoidLatin-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+8 beginbfchar
+<80> <FB01>
+<81> <FB02>
+<E0> <00E0>
+<E7> <00E7>
+<E8> <00E8>
+<E9> <00E9>
+<EA> <00EA>
+<F4> <00F4>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+endstream
+endobj
+10 0 obj
+<< /Length 327 >>
+stream
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /VoidSymbol-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<AE> <2192>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+endstream
+endobj
+11 0 obj
+<< /Length 2369 >>
+stream
+1 1 1 rg 0 0 1000 792 re f
+0.08 0.08 0.08 rg
+BT /F2 12 Tf 72.00 700.00 Td <436f6e646974696f6e73> Tj ET
+BT /F3 12 Tf 136.51 700.00 Td <64276f7074696d616c6974e9> Tj ET
+BT /F1 12 Tf 200.82 700.00 Td <3a> Tj ET
+BT /F1 12 Tf 208.16 700.00 Td <283129> Tj ET
+BT /F2 12 Tf 226.82 700.00 Td <736f75732d737472756374757265> Tj ET
+BT /F1 12 Tf 312.92 700.00 Td <6f7074696d616c65> Tj ET
+BT /F1 12 Tf 362.27 700.00 Td <6574> Tj ET
+BT /F2 12 Tf 376.28 700.00 Td <283229> Tj ET
+BT /F3 12 Tf 396.12 700.00 Td <70726f707269e974e9> Tj ET
+BT /F1 12 Tf 447.47 700.00 Td <6475> Tj ET
+BT /F2 12 Tf 464.81 700.00 Td <63686f6978> Tj ET
+BT /F3 12 Tf 499.06 700.00 Td <676c6f75746f6e> Tj ET
+BT /F1 12 Tf 542.42 700.00 Td <6f7074696d616c> Tj ET
+BT /F1 12 Tf 585.10 700.00 Td <286c65> Tj ET
+BT /F2 12 Tf 602.43 700.00 Td <6d65696c6c657572> Tj ET
+BT /F1 12 Tf 72.00 680.00 Td <63686f6978> Tj ET
+BT /F3 12 Tf 104.01 680.00 Td <6c6f63616c> Tj ET
+BT /F2 12 Tf 132.68 680.00 Td <61707061727469656e74> Tj ET
+BT /F1 12 Tf 194.31 680.00 Td <e0> Tj ET
+BT /F1 12 Tf 204.99 680.00 Td <756e65> Tj ET
+BT /F2 12 Tf 229.00 680.00 Td <736f6c7574696f6e> Tj ET
+BT /F3 12 Tf 277.66 680.00 Td <676c6f62616c65> Tj ET
+BT /F1 12 Tf 320.35 680.00 Td <6f7074696d616c65292e> Tj ET
+BT /F1 12 Tf 72.00 660.00 Td <36> Tj ET
+BT /F2 12 Tf 82.67 660.00 Td <e97461706573> Tj ET
+BT /FS 12 Tf 125.58 660.00 Td <ae> Tj ET
+BT /F2 12 Tf 141.58 660.00 Td <64e9806e6972> Tj ET
+BT /F1 12 Tf 180.87 660.00 Td <6c65> Tj ET
+BT /F3 12 Tf 194.20 660.00 Td <63726974e87265> Tj ET
+BT /F1 12 Tf 231.54 660.00 Td <64276f7074696d69736174696f6e> Tj ET
+BT /F1 12 Tf 308.52 660.00 Td <70756973> Tj ET
+BT /F2 12 Tf 334.53 660.00 Td <6964656e7469806572> Tj ET
+BT /F1 12 Tf 387.51 660.00 Td <6574> Tj ET
+BT /F3 12 Tf 401.52 660.00 Td <76e97269806572> Tj ET
+BT /F1 12 Tf 441.52 660.00 Td <6c61> Tj ET
+BT /F1 12 Tf 454.85 660.00 Td <736f6c7574696f6e> Tj ET
+BT /F2 12 Tf 500.20 660.00 Td <806e616c65> Tj ET
+BT /F1 12 Tf 72.00 640.00 Td <436f6e7472f46c65> Tj ET
+BT /F1 12 Tf 120.69 640.00 Td <6465> Tj ET
+BT /F3 12 Tf 138.03 640.00 Td <817578> Tj ET
+BT /FS 12 Tf 160.70 640.00 Td <ae> Tj ET
+BT /F2 12 Tf 176.70 640.00 Td <72e9816578696f6e> Tj ET
+BT /F1 12 Tf 229.68 640.00 Td <676c6f62616c65> Tj ET
+BT /F1 12 Tf 272.37 640.00 Td <6574> Tj ET
+BT /F3 12 Tf 286.38 640.00 Td <76e9726980636174696f6e> Tj ET
+BT /F1 12 Tf 347.72 640.00 Td <636f6d706ce874652e> Tj ET
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000279 00000 n 
+0000000382 00000 n 
+0000000490 00000 n 
+0000000601 00000 n 
+0000000686 00000 n 
+0000000783 00000 n 
+0000001244 00000 n 
+0000001623 00000 n 
+trailer
+<< /Size 12 /Root 1 0 R >>
+startxref
+4045
+%%EOF

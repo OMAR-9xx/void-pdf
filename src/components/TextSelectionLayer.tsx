@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { findAnnotationAtPdfPoint } from "../state/annotations";
 import { displayNormalizedToPdf, pdfRectToOverlayStyle } from "../state/editOverlay";
 import { selectElementText } from "../state/selection";
@@ -50,6 +50,19 @@ function clientPointToPdfPoint(
   if (u < 0 || u > 1 || v < 0 || v > 1) return null;
   // Rotation-aware inverse mapping so rotated pages hit-test correctly.
   return displayNormalizedToPdf(u, v, page);
+}
+
+function spansShareVisualLine(a: TextSpan, b: TextSpan): boolean {
+  const aHeight = a.bbox.top - a.bbox.bottom;
+  const bHeight = b.bbox.top - b.bbox.bottom;
+  const maxHeight = Math.max(aHeight, bHeight, 1);
+  const minHeight = Math.min(aHeight, bHeight);
+  const overlap = Math.min(a.bbox.top, b.bbox.top) - Math.max(a.bbox.bottom, b.bbox.bottom);
+  const cyA = (a.bbox.bottom + a.bbox.top) / 2;
+  const cyB = (b.bbox.bottom + b.bbox.top) / 2;
+  return (
+    (overlap > 0 && overlap >= 0.5 * minHeight) || Math.abs(cyA - cyB) <= 0.6 * maxHeight
+  );
 }
 
 function clientRectsToPdfRects(
@@ -117,6 +130,19 @@ export const TextSelectionLayer = memo(function TextSelectionLayer({
       }
     }
     return map;
+  }, [pageText]);
+
+  const lineGroups = useMemo(() => {
+    const groups: TextSpan[][] = [];
+    for (const span of pageText?.spans ?? []) {
+      const group = groups[groups.length - 1];
+      if (group && spansShareVisualLine(group[group.length - 1], span)) {
+        group.push(span);
+      } else {
+        groups.push([span]);
+      }
+    }
+    return groups;
   }, [pageText]);
 
   if ((!pageText || pageText.spans.length === 0) && annotations.length === 0) {
@@ -226,17 +252,45 @@ export const TextSelectionLayer = memo(function TextSelectionLayer({
           });
         }
       }}
-      style={{ containerType: "size" }}
+      style={{ containerType: "size", fontSize: 0, lineHeight: 0 }}
       className="pdf-text-layer absolute inset-0 z-10 cursor-default select-text"
     >
-      {pageText?.spans.map((span) => (
-        <SelectableSpan
-          key={spanKeyFor(span.id)}
-          span={span}
-          spanKey={spanKeyFor(span.id)}
-          page={page}
-        />
-      ))}
+      {lineGroups.map((group, groupIdx) => {
+        const rects = group.map((span) => pdfRectToOverlayStyle(span.bbox, page));
+        const lineTopPct = Math.min(...rects.map((r) => r.topPct));
+        const lineBottomPct = Math.max(...rects.map((r) => r.topPct + r.heightPct));
+        const lineHeightPct = Math.max(lineBottomPct - lineTopPct, 0.01);
+        return (
+          <Fragment key={spanKeyFor(group[0].id)}>
+            {groupIdx > 0 && (
+              <br
+                aria-hidden="true"
+                style={{ fontSize: 0, lineHeight: 0 }}
+                className="pointer-events-none selection:bg-transparent"
+              />
+            )}
+            <div
+              style={{
+                top: `${lineTopPct}%`,
+                height: `${lineHeightPct}%`,
+              }}
+              className="absolute inset-x-0"
+            >
+              {group.map((span, i) => (
+                <SelectableSpan
+                  key={spanKeyFor(span.id)}
+                  span={span}
+                  spanKey={spanKeyFor(span.id)}
+                  page={page}
+                  rect={rects[i]}
+                  lineTopPct={lineTopPct}
+                  lineHeightPct={lineHeightPct}
+                />
+              ))}
+            </div>
+          </Fragment>
+        );
+      })}
     </div>
   );
 });
@@ -245,15 +299,22 @@ interface SelectableSpanProps {
   span: TextSpan;
   spanKey: string;
   page: PageInfo;
+  rect: ReturnType<typeof pdfRectToOverlayStyle>;
+  lineTopPct: number;
+  lineHeightPct: number;
 }
 
 const SelectableSpan = memo(function SelectableSpan({
   span,
   spanKey,
   page,
+  rect,
+  lineTopPct,
+  lineHeightPct,
 }: SelectableSpanProps) {
   const spanRef = useRef<HTMLSpanElement | null>(null);
-  const rect = pdfRectToOverlayStyle(span.bbox, page);
+  const childTopPct = ((rect.topPct - lineTopPct) / lineHeightPct) * 100;
+  const childHeightPct = (rect.heightPct / lineHeightPct) * 100;
 
   // Font sizes scale with the page via container units, so only measure the
   // horizontal width ratio once per span instead of on every zoom frame.
@@ -267,7 +328,7 @@ const SelectableSpan = memo(function SelectableSpan({
     if (naturalWidth > 0.5 && Number.isFinite(targetWidthPx) && targetWidthPx > 0) {
       node.style.transform = `scaleX(${targetWidthPx / naturalWidth})`;
     }
-  }, [span, page]);
+  }, [span, page, rect.widthPct]);
 
   return (
     <span
@@ -275,8 +336,8 @@ const SelectableSpan = memo(function SelectableSpan({
       data-span-key={spanKey}
       style={{
         left: `${rect.leftPct}%`,
-        top: `${rect.topPct}%`,
-        height: `${rect.heightPct}%`,
+        top: `${childTopPct}%`,
+        height: `${childHeightPct}%`,
         fontSize: `max(7px, calc(max(8px, ${rect.heightPct}cqh) * 0.88))`,
         lineHeight: `max(8px, ${rect.heightPct}cqh)`,
         transformOrigin: "left top",

@@ -21,7 +21,7 @@ body:
     attributes:
       label: Void PDF version
       description: Check Help → About or the installer filename.
-      value: v1.0.1
+      value: v1.0.4
     validations:
       required: true
 
