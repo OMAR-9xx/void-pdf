@@ -15,8 +15,8 @@ use crate::error::AppError;
 use crate::renderer::coords::PageGeometry;
 use crate::text_edit::model::PdfRect;
 use crate::text_edit::mutate::{
-    encode_winansi, ensure_standard_font_on_page, replace_page_content, resolve_page_id,
-    validate_font_family, validate_rgb,
+    decode_winansi, encode_winansi, ensure_standard_font_on_page, replace_page_content,
+    resolve_page_id, validate_font_family, validate_rgb,
 };
 
 /// Minimum trimmed text characters below which a page with a raster image is treated as scanned.
@@ -29,8 +29,10 @@ const OCR_FONT_KEY: &str = "VoidOcrHelv";
 const OCR_FONT_BASE: &str = "Helvetica";
 /// Default approximate descender offset as a fraction of font size (Helvetica).
 const DESCENDER_FRACTION: f32 = 0.21;
-/// Cover & Replace background bleed in PDF points.
+/// Cover & Replace background bleed in PDF points for OCR word patches.
 const COVER_BLEED_PT: f32 = 1.0;
+/// Cover & Replace outward safety bleed in PDF points for text-edit patches.
+pub const TEXT_COVER_BLEED_PT: f32 = 1.5;
 
 static OCR_PATCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -571,6 +573,46 @@ pub fn cover_and_replace_ocr_word(
     )
 }
 
+/// One emitted text run inside a `/VoidTextPatch` marked-content block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchSegment {
+    pub text: String,
+    pub font_family: Standard14Font,
+    pub font_size: f32,
+    pub fg_rgb: [f32; 3],
+    pub x: f32,
+    pub y: f32,
+    pub op_index: Option<usize>,
+}
+
+/// Parsed metadata and segments for an existing `/VoidTextPatch` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextPatchMeta {
+    pub id: i64,
+    pub cover_rect: PdfRect,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub bg_rgb: [f32; 3],
+    pub segments: Vec<PatchSegment>,
+}
+
+fn standard_14_from_resource_key(key: &str) -> Standard14Font {
+    match key {
+        "VoidFallbackHelvBold" => Standard14Font::HelveticaBold,
+        "VoidFallbackHelvOblique" => Standard14Font::HelveticaOblique,
+        "VoidFallbackHelvBoldOblique" => Standard14Font::HelveticaBoldOblique,
+        "VoidFallbackTimes" => Standard14Font::TimesRoman,
+        "VoidFallbackTimesBold" => Standard14Font::TimesBold,
+        "VoidFallbackTimesItalic" => Standard14Font::TimesItalic,
+        "VoidFallbackTimesBoldItalic" => Standard14Font::TimesBoldItalic,
+        "VoidFallbackCour" => Standard14Font::Courier,
+        "VoidFallbackCourBold" => Standard14Font::CourierBold,
+        "VoidFallbackCourOblique" => Standard14Font::CourierOblique,
+        "VoidFallbackCourBoldOblique" => Standard14Font::CourierBoldOblique,
+        _ => Standard14Font::Helvetica,
+    }
+}
+
 /// Replaces any editable span (unmapped, subsetted/CID, Form XObject, glyph-per-object):
 /// leaves the original content untouched (wrapped in `q ... Q`) and appends an opaque
 /// cover rectangle plus visible Standard-14 replacement text as an undoable patch.
@@ -581,34 +623,490 @@ pub fn cover_and_replace_text(
     new_text: &str,
     style: &OcrCoverStyle,
 ) -> Result<OcrPatch, AppError> {
-    let bg = validate_rgb(style.bg_rgb)?;
-    let fg = validate_rgb(style.fg_rgb)?;
-    let font_name = style.font_family.pdf_name();
-    let (font_key, font_base) = validate_font_family(font_name)?;
+    let font_size = if style.font_size.is_finite() {
+        style.font_size.clamp(4.0, 200.0)
+    } else {
+        12.0
+    };
     let rect = target_rect.normalized();
-    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+    let baseline_y = rect.bottom + font_size * DESCENDER_FRACTION;
+    let segments = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        vec![PatchSegment {
+            text: new_text.to_string(),
+            font_family: style.font_family,
+            font_size,
+            fg_rgb: style.fg_rgb,
+            x: rect.left,
+            y: baseline_y,
+            op_index: None,
+        }]
+    };
+    cover_and_replace_text_segments(
+        doc,
+        page_index,
+        rect.expanded(TEXT_COVER_BLEED_PT),
+        style.bg_rgb,
+        (rect.left, baseline_y),
+        &segments,
+        &[],
+    )
+}
+
+/// Returns the subset of `candidate_ops` on `page_index`'s `/Contents` stream that are
+/// safe to blank before drawing a `/VoidTextPatch` (top-level text-showing ops outside
+/// `/VoidOcr` and `/VoidTextPatch` whose decoded text matches a subset of `span_text`).
+pub fn find_safe_blank_ops(
+    doc: &Document,
+    page_index: usize,
+    candidate_ops: &[usize],
+    span_text: &str,
+) -> Vec<usize> {
+    if candidate_ops.is_empty() {
+        return Vec::new();
+    }
+    let Ok(page_id) = resolve_page_id(doc, page_index) else {
+        return Vec::new();
+    };
+    let Ok(content) = doc.get_and_decode_page_content(page_id) else {
+        return Vec::new();
+    };
+    let span_compact: String = span_text.chars().filter(|c| !c.is_whitespace()).collect();
+    if span_compact.is_empty() {
+        return Vec::new();
+    }
+
+    let mut marked_protected = vec![false];
+    let mut protected_at = vec![false; content.operations.len()];
+    for (idx, op) in content.operations.iter().enumerate() {
+        match op.operator.as_str() {
+            "BDC" | "BMC" => {
+                let is_protected = op.operator == "BDC"
+                    && matches!(
+                        op.operands.first(),
+                        Some(Object::Name(n)) if n == b"VoidOcr" || n == b"VoidTextPatch"
+                    );
+                marked_protected.push(is_protected || *marked_protected.last().unwrap_or(&false));
+            }
+            "EMC" => {
+                if marked_protected.len() > 1 {
+                    marked_protected.pop();
+                }
+            }
+            _ => {}
+        }
+        protected_at[idx] = *marked_protected.last().unwrap_or(&false);
+    }
+
+    let mut safe = Vec::new();
+    for &idx in candidate_ops {
+        let Some(op) = content.operations.get(idx) else {
+            continue;
+        };
+        if protected_at[idx] || !matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+            continue;
+        }
+        let raw = decode_text_op(op);
+        let raw_compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        // Only blank when the decoded text is non-empty and belongs to this span,
+        // avoiding accidental removal of unrelated text sharing a Tj operator.
+        if !raw_compact.is_empty() && span_compact.contains(&raw_compact) {
+            safe.push(idx);
+        }
+    }
+    safe.sort_unstable();
+    safe.dedup();
+    safe
+}
+
+/// Emits one CTM-isolated `/VoidTextPatch` covering `cover_rect` with zero or more
+/// independently styled `BT ... ET` segments, optionally blanking matched original ops.
+pub fn cover_and_replace_text_segments(
+    doc: &mut Document,
+    page_index: usize,
+    cover_rect: PdfRect,
+    bg_rgb: [f32; 3],
+    origin: (f32, f32),
+    segments: &[PatchSegment],
+    blank_ops: &[usize],
+) -> Result<OcrPatch, AppError> {
+    let bg = validate_rgb(bg_rgb)?;
+    let cover = cover_rect.normalized();
+    if !cover.is_finite() || cover.width() <= 0.0 || cover.height() <= 0.0 {
         return Err(AppError::InvalidInput(
             "cover & replace requires a non-empty target rectangle".to_string(),
         ));
     }
+
     let page_id = resolve_page_id(doc, page_index)?;
     let before_content = doc.get_page_content(page_id);
-    let content = doc.get_and_decode_page_content(page_id)?;
-    append_cover_patch(
-        doc,
-        page_id,
+    let mut content = doc.get_and_decode_page_content(page_id)?;
+
+    for &idx in blank_ops {
+        if let Some(op) = content.operations.get_mut(idx)
+            && matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"")
+        {
+            let _ = mutate_text_operation(op, Vec::new());
+        }
+    }
+
+    for seg in segments {
+        if !seg.text.is_empty() {
+            let (font_key, font_base) = validate_font_family(seg.font_family.pdf_name())?;
+            ensure_standard_font_on_page(doc, page_id, font_key, font_base)?;
+        }
+    }
+
+    let mut content_bytes = Content {
+        operations: content.operations.clone(),
+    }
+    .encode()?;
+    if !content_bytes.is_empty() && !is_single_q_wrapped(&content.operations) {
+        content_bytes = wrap_q_q(&content_bytes);
+    }
+    if !content_bytes.is_empty() && !content_bytes.ends_with(b"\n") {
+        content_bytes.push(b'\n');
+    }
+
+    let meta = TextPatchMeta {
+        id: OCR_PATCH_ID.fetch_add(1, Ordering::Relaxed) as i64,
+        cover_rect: cover,
+        origin_x: origin.0,
+        origin_y: origin.1,
+        bg_rgb: bg,
+        segments: segments.to_vec(),
+    };
+    let patch_bytes = Content {
+        operations: encode_text_patch_ops(&meta)?,
+    }
+    .encode()?;
+    content_bytes.extend_from_slice(&patch_bytes);
+    replace_page_content(doc, page_index, content_bytes.clone())?;
+
+    Ok(OcrPatch {
         page_index,
         before_content,
-        content,
-        rect,
-        new_text,
-        style,
-        bg,
-        fg,
-        font_key,
-        font_base,
-        b"VoidTextPatch",
-    )
+        after_content: content_bytes,
+    })
+}
+
+/// Locates and parses an existing `/VoidTextPatch` block by `/Id` on `page_index`.
+pub fn parse_text_patch(
+    doc: &Document,
+    page_index: usize,
+    patch_id: i64,
+) -> Result<Option<(usize, usize, TextPatchMeta)>, AppError> {
+    let page_id = resolve_page_id(doc, page_index)?;
+    let content = doc.get_and_decode_page_content(page_id)?;
+    let ops = &content.operations;
+
+    let mut bdc_idx: Option<usize> = None;
+    let mut dict_ref: Option<&lopdf::Dictionary> = None;
+    let mut depth = 0i32;
+    let mut emc_idx: Option<usize> = None;
+
+    for (i, op) in ops.iter().enumerate() {
+        match op.operator.as_str() {
+            "BDC" | "BMC" => {
+                if bdc_idx.is_none() {
+                    if op.operator == "BDC"
+                        && matches!(op.operands.first(), Some(Object::Name(n)) if n == b"VoidTextPatch")
+                        && let Some(Object::Dictionary(dict)) = op.operands.get(1)
+                        && dict.get(b"Id").ok().and_then(|o| o.as_i64().ok()) == Some(patch_id)
+                    {
+                        bdc_idx = Some(i);
+                        dict_ref = Some(dict);
+                        depth = 1;
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+            "EMC" => {
+                if bdc_idx.is_some() {
+                    depth -= 1;
+                    if depth == 0 {
+                        emc_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (Some(bdc_i), Some(emc_i), Some(dict)) = (bdc_idx, emc_idx, dict_ref) else {
+        return Ok(None);
+    };
+
+    let start_idx = if bdc_i > 0 && ops[bdc_i - 1].operator == "q" {
+        bdc_i - 1
+    } else {
+        bdc_i
+    };
+    let end_idx = if emc_i + 1 < ops.len() && ops[emc_i + 1].operator == "Q" {
+        emc_i + 1
+    } else {
+        emc_i
+    };
+
+    let mut cover_rect = dict
+        .get(b"CoverRect")
+        .ok()
+        .and_then(|o| o.as_array().ok())
+        .filter(|arr| arr.len() >= 4)
+        .and_then(|arr| {
+            Some(
+                PdfRect::new(
+                    number_f32(&arr[0])?,
+                    number_f32(&arr[1])?,
+                    number_f32(&arr[2])?,
+                    number_f32(&arr[3])?,
+                )
+                .normalized(),
+            )
+        });
+    let mut bg_rgb = match (
+        dict.get(b"BgR").ok().and_then(number_f32),
+        dict.get(b"BgG").ok().and_then(number_f32),
+        dict.get(b"BgB").ok().and_then(number_f32),
+    ) {
+        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        _ => None,
+    };
+
+    let mut in_bt = false;
+    let mut cur_font = Standard14Font::Helvetica;
+    let mut cur_size = 12.0f32;
+    let mut cur_fg = [0.0f32, 0.0, 0.0];
+    let mut cur_x = 0.0f32;
+    let mut cur_y = 0.0f32;
+    let mut segments = Vec::new();
+
+    for (i, op) in ops.iter().enumerate().take(emc_i).skip(bdc_i + 1) {
+        match op.operator.as_str() {
+            "rg" if op.operands.len() >= 3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    number_f32(&op.operands[0]),
+                    number_f32(&op.operands[1]),
+                    number_f32(&op.operands[2]),
+                ) {
+                    if in_bt {
+                        cur_fg = [r, g, b];
+                    } else if bg_rgb.is_none() {
+                        bg_rgb = Some([r, g, b]);
+                    }
+                }
+            }
+            "re" if !in_bt && op.operands.len() >= 4 => {
+                if cover_rect.is_none()
+                    && let (Some(x), Some(y), Some(w), Some(h)) = (
+                        number_f32(&op.operands[0]),
+                        number_f32(&op.operands[1]),
+                        number_f32(&op.operands[2]),
+                        number_f32(&op.operands[3]),
+                    )
+                {
+                    cover_rect = Some(PdfRect::new(x, y, x + w, y + h).normalized());
+                }
+            }
+            "BT" => in_bt = true,
+            "ET" => in_bt = false,
+            "Tf" if in_bt => {
+                if let (Some(Object::Name(name)), Some(size)) =
+                    (op.operands.first(), op.operands.get(1).and_then(number_f32))
+                {
+                    cur_font = standard_14_from_resource_key(&String::from_utf8_lossy(name));
+                    cur_size = size;
+                }
+            }
+            "Tm" if in_bt => {
+                if let Some(m) = parse_matrix(&op.operands) {
+                    cur_x = m[4];
+                    cur_y = m[5];
+                }
+            }
+            "Tj" if in_bt => {
+                if let Some(Object::String(bytes, _)) = op.operands.first() {
+                    segments.push(PatchSegment {
+                        text: decode_winansi(bytes),
+                        font_family: cur_font,
+                        font_size: cur_size,
+                        fg_rgb: cur_fg,
+                        x: cur_x,
+                        y: cur_y,
+                        op_index: Some(i),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cover = cover_rect.ok_or_else(|| {
+        AppError::InvalidInput(format!("VoidTextPatch {patch_id} is missing cover rect"))
+    })?;
+    let origin_x = dict
+        .get(b"OriginX")
+        .ok()
+        .and_then(number_f32)
+        .or_else(|| segments.first().map(|s| s.x))
+        .unwrap_or(cover.left);
+    let origin_y = dict
+        .get(b"OriginY")
+        .ok()
+        .and_then(number_f32)
+        .or_else(|| segments.first().map(|s| s.y))
+        .unwrap_or(cover.bottom);
+
+    Ok(Some((
+        start_idx,
+        end_idx,
+        TextPatchMeta {
+            id: patch_id,
+            cover_rect: cover,
+            origin_x,
+            origin_y,
+            bg_rgb: bg_rgb.unwrap_or([1.0, 1.0, 1.0]),
+            segments,
+        },
+    )))
+}
+
+/// Replaces an existing `/VoidTextPatch` block in place without stacking duplicate patches.
+pub fn replace_text_patch(
+    doc: &mut Document,
+    page_index: usize,
+    patch_id: i64,
+    updated: &TextPatchMeta,
+) -> Result<OcrPatch, AppError> {
+    let page_id = resolve_page_id(doc, page_index)?;
+    let before_content = doc.get_page_content(page_id);
+    let Some((start_idx, end_idx, _)) = parse_text_patch(doc, page_index, patch_id)? else {
+        return Err(AppError::InvalidInput(format!(
+            "VoidTextPatch {patch_id} not found on page {}",
+            page_index + 1
+        )));
+    };
+    for seg in &updated.segments {
+        if !seg.text.is_empty() {
+            let (font_key, font_base) = validate_font_family(seg.font_family.pdf_name())?;
+            ensure_standard_font_on_page(doc, page_id, font_key, font_base)?;
+        }
+    }
+    let mut content = doc.get_and_decode_page_content(page_id)?;
+    let replacement = encode_text_patch_ops(updated)?;
+    content.operations.splice(start_idx..=end_idx, replacement);
+    let after_content = content.encode()?;
+    replace_page_content(doc, page_index, after_content.clone())?;
+    Ok(OcrPatch {
+        page_index,
+        before_content,
+        after_content,
+    })
+}
+
+fn encode_text_patch_ops(meta: &TextPatchMeta) -> Result<Vec<Operation>, AppError> {
+    let bg = validate_rgb(meta.bg_rgb)?;
+    let cover = meta.cover_rect.normalized();
+    if !cover.is_finite() || cover.width() <= 0.0 || cover.height() <= 0.0 {
+        return Err(AppError::InvalidInput(
+            "cover & replace requires a non-empty target rectangle".to_string(),
+        ));
+    }
+
+    let mut ops = vec![
+        Operation::new("q", vec![]),
+        Operation::new(
+            "BDC",
+            vec![
+                Object::Name(b"VoidTextPatch".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "Id" => meta.id,
+                    "CoverRect" => vec![
+                        Object::Real(f64::from(cover.left)),
+                        Object::Real(f64::from(cover.bottom)),
+                        Object::Real(f64::from(cover.right)),
+                        Object::Real(f64::from(cover.top)),
+                    ],
+                    "OriginX" => Object::Real(f64::from(meta.origin_x)),
+                    "OriginY" => Object::Real(f64::from(meta.origin_y)),
+                    "BgR" => Object::Real(f64::from(bg[0])),
+                    "BgG" => Object::Real(f64::from(bg[1])),
+                    "BgB" => Object::Real(f64::from(bg[2])),
+                }),
+            ],
+        ),
+        Operation::new(
+            "rg",
+            vec![
+                Object::Real(f64::from(bg[0])),
+                Object::Real(f64::from(bg[1])),
+                Object::Real(f64::from(bg[2])),
+            ],
+        ),
+        Operation::new(
+            "re",
+            vec![
+                Object::Real(f64::from(cover.left)),
+                Object::Real(f64::from(cover.bottom)),
+                Object::Real(f64::from(cover.width())),
+                Object::Real(f64::from(cover.height())),
+            ],
+        ),
+        Operation::new("f", vec![]),
+    ];
+
+    for seg in &meta.segments {
+        let encoded = encode_winansi(&seg.text)?;
+        if encoded.is_empty() {
+            continue;
+        }
+        let fg = validate_rgb(seg.fg_rgb)?;
+        let (font_key, _) = validate_font_family(seg.font_family.pdf_name())?;
+        let font_size = if seg.font_size.is_finite() {
+            seg.font_size.clamp(4.0, 200.0)
+        } else {
+            12.0
+        };
+        ops.extend([
+            Operation::new("BT", vec![]),
+            Operation::new(
+                "Tf",
+                vec![
+                    Object::Name(font_key.as_bytes().to_vec()),
+                    Object::Real(f64::from(font_size)),
+                ],
+            ),
+            Operation::new(
+                "rg",
+                vec![
+                    Object::Real(f64::from(fg[0])),
+                    Object::Real(f64::from(fg[1])),
+                    Object::Real(f64::from(fg[2])),
+                ],
+            ),
+            Operation::new("Tr", vec![Object::Integer(0)]),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(f64::from(seg.x)),
+                    Object::Real(f64::from(seg.y)),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::String(encoded, StringFormat::Literal)]),
+            Operation::new("ET", vec![]),
+        ]);
+    }
+
+    ops.push(Operation::new("EMC", vec![]));
+    ops.push(Operation::new("Q", vec![]));
+    Ok(ops)
 }
 
 #[allow(clippy::too_many_arguments)]

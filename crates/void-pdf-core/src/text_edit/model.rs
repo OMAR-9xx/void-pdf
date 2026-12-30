@@ -396,6 +396,9 @@ pub struct TextSpan {
     /// Non-stroking fill RGB color extracted from PDFium (each channel in `0.0..=1.0`).
     #[serde(default)]
     pub color_rgb: Option<[f32; 3]>,
+    /// Identifier of the `/VoidTextPatch` marked-content block owning this span, if any.
+    #[serde(default)]
+    pub patch_id: Option<i64>,
 }
 
 /// Extracted text spans for one page in deterministic reading order.
@@ -420,6 +423,37 @@ pub struct TextStyleOverride {
     pub bold: Option<bool>,
     /// When set, selects the italic/oblique Standard-14 variant of the family.
     pub italic: Option<bool>,
+    /// Inclusive start Unicode scalar (`char`) index for partial-run styling.
+    pub selection_start: Option<usize>,
+    /// Exclusive end Unicode scalar (`char`) index for partial-run styling.
+    pub selection_end: Option<usize>,
+}
+
+/// Splits `text` into `(prefix, selection, suffix)` using Unicode scalar (`char`) indices.
+/// Returns `None` if `start >= end` or `end` exceeds the character count.
+pub fn split_char_range(text: &str, start: usize, end: usize) -> Option<(&str, &str, &str)> {
+    if start >= end {
+        return None;
+    }
+    let total_chars = text.chars().count();
+    if end > total_chars {
+        return None;
+    }
+    let start_byte = if start == 0 {
+        0
+    } else {
+        text.char_indices().nth(start)?.0
+    };
+    let end_byte = if end == total_chars {
+        text.len()
+    } else {
+        text.char_indices().nth(end)?.0
+    };
+    Some((
+        &text[..start_byte],
+        &text[start_byte..end_byte],
+        &text[end_byte..],
+    ))
 }
 
 /// Supported ISO 32000-1 text-markup annotation subtypes.
@@ -647,6 +681,7 @@ mod tests {
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
             color_rgb: None,
+            patch_id: None,
         }
     }
 

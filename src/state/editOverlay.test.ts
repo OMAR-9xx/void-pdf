@@ -10,6 +10,7 @@ import {
   shouldCommitSpanText,
   stripSubsetPrefix,
   unsupportedReason,
+  utf16ToScalarIndex,
 } from "./editOverlay";
 import type { PageInfo, PdfRect } from "./types";
 
@@ -249,5 +250,14 @@ describe("font detection helpers", () => {
         reason,
       ),
     ).toBeNull();
+  });
+});
+
+describe("utf16ToScalarIndex", () => {
+  it("maps BMP and surrogate-pair offsets to Unicode scalar indices", () => {
+    expect(utf16ToScalarIndex("Northstar", 0)).toBe(0);
+    expect(utf16ToScalarIndex("Northstar", 9)).toBe(9);
+    expect(utf16ToScalarIndex("a😀b", 3)).toBe(2);
+    expect(utf16ToScalarIndex("a😀b", 1)).toBe(1);
   });
 });

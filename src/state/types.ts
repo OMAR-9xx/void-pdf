@@ -14,6 +14,8 @@ export interface TextStyleOverride {
   color_rgb?: [number, number, number] | null;
   bold?: boolean | null;
   italic?: boolean | null;
+  selection_start?: number | null;
+  selection_end?: number | null;
 }
 
 export interface OutlineItem {

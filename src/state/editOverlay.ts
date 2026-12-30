@@ -9,6 +9,18 @@ export interface OverlayPercentRect {
   heightPct: number;
 }
 
+/** Converts a JS UTF-16 selection offset into a Unicode scalar (`char`) index. */
+export function utf16ToScalarIndex(text: string, utf16Index: number): number {
+  let u16 = 0;
+  let scalar = 0;
+  for (const ch of text) {
+    if (u16 >= utf16Index) return scalar;
+    u16 += ch.length;
+    scalar += 1;
+  }
+  return scalar;
+}
+
 function normalizeRotation(degrees: number): 0 | 90 | 180 | 270 {
   const mod = ((Math.round(degrees) % 360) + 360) % 360;
   if (mod === 90 || mod === 180 || mod === 270) return mod;

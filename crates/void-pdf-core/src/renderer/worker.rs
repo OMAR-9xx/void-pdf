@@ -14,7 +14,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbounded};
@@ -26,18 +26,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::ocr::{
-    OcrCoverStyle, OcrLayerResult, OcrPageStatus, OcrWord, Standard14Font,
-    cover_and_replace_ocr_word as cover_replace_ocr_word, cover_and_replace_text,
-    detect_scanned_page, inject_ocr_text_layer_with_patch, sample_background_rgb,
+    OcrCoverStyle, OcrLayerResult, OcrPageStatus, OcrWord, PatchSegment, Standard14Font,
+    TEXT_COVER_BLEED_PT, cover_and_replace_ocr_word as cover_replace_ocr_word,
+    cover_and_replace_text_segments, detect_scanned_page, find_safe_blank_ops,
+    inject_ocr_text_layer_with_patch, parse_text_patch, replace_text_patch,
+    sample_background_rgb,
 };
 use crate::pdf_ops::{MergeSource, SplitMode, merge, parse_page_ranges, remove, reorder, split};
-use crate::text_edit::mutate::resolve_fallback_standard_font;
+use crate::text_edit::mutate::{encode_winansi, resolve_fallback_standard_font};
 use crate::text_edit::{
     AnnotationKind, EditHistory, Editability, HistoryAction, OutlineItem, PageAnnotation,
-    PageTextMap, PdfRect, SearchMatch, TextSpanId, TextStyleOverride, add_markup_annotation,
-    add_text_box as add_page_text_box, apply_annotation_patch, apply_text_edit_styled,
-    extract_page_text as extract_page_text_map, list_markup_annotations, merge_same_line_rects,
-    remove_annotation as remove_page_annotation, replace_page_content, replace_stream_content,
+    PageTextMap, PdfRect, SearchMatch, TextSpan, TextSpanId, TextStyleOverride,
+    add_markup_annotation, add_text_box as add_page_text_box, apply_annotation_patch,
+    apply_text_edit_styled, extract_page_text as extract_page_text_map, list_markup_annotations,
+    merge_same_line_rects, remove_annotation as remove_page_annotation, replace_page_content,
+    replace_stream_content, split_char_range,
 };
 
 use super::cache::{
@@ -1669,6 +1672,310 @@ fn search_entry_document(
     Ok(matches)
 }
 
+struct MeasuredTextMetrics {
+    advance: f32,
+    ink_right: f32,
+    rel_bottom: f32,
+    rel_top: f32,
+}
+
+fn measure_standard14_metrics(
+    pdfium: &Pdfium,
+    base_font: &str,
+    size_pt: f32,
+    text: &str,
+) -> Result<MeasuredTextMetrics, AppError> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{Dictionary, Document, Object, Stream, StringFormat, dictionary};
+
+    let size = if size_pt.is_finite() {
+        size_pt.clamp(4.0, 200.0)
+    } else {
+        12.0
+    };
+    if text.is_empty() {
+        return Ok(MeasuredTextMetrics {
+            advance: 0.0,
+            ink_right: 0.0,
+            rel_bottom: 0.0,
+            rel_top: 0.0,
+        });
+    }
+    let sentinel = format!("{text}|");
+    let encoded = encode_winansi(&sentinel)?;
+
+    const ORIGIN_X: f64 = 10.0;
+    const ORIGIN_Y: f64 = 50.0;
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => base_font,
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new(
+            "Tf",
+            vec![Object::Name(b"F1".to_vec()), Object::Real(f64::from(size))],
+        ),
+        Operation::new(
+            "Tm",
+            vec![
+                Object::Integer(1),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(1),
+                Object::Real(ORIGIN_X),
+                Object::Real(ORIGIN_Y),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::String(encoded, StringFormat::Literal)]),
+        Operation::new("ET", vec![]),
+    ];
+    let stream_bytes = Content { operations: ops }.encode()?;
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), stream_bytes));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 4000.into(), 400.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes)?;
+    let temp_doc = pdfium.load_pdf_from_byte_vec(pdf_bytes, None)?;
+    let page = temp_doc.pages().get(0)?;
+    let text_page = page.text()?;
+
+    let text_chars = text_page.chars();
+    let all_chars: Vec<_> = text_chars.iter().collect();
+    let sentinel_x = all_chars
+        .iter()
+        .rev()
+        .find(|ch| ch.unicode_char() == Some('|'))
+        .and_then(|ch| ch.origin().ok())
+        .map(|(ox, _)| ox.value - ORIGIN_X as f32)
+        .unwrap_or_else(|| size * 0.55 * text.chars().count() as f32);
+
+    let mut ink_right = 0.0f32;
+    let mut rel_bottom = 0.0f32;
+    let mut rel_top = size * 0.72;
+    let mut has_bounds = false;
+    let text_char_len = all_chars.len().saturating_sub(1);
+    for ch in all_chars.iter().take(text_char_len) {
+        if let Ok(b) = ch.tight_bounds() {
+            let r = b.right().value - ORIGIN_X as f32;
+            let bt = b.bottom().value - ORIGIN_Y as f32;
+            let tp = b.top().value - ORIGIN_Y as f32;
+            if r.is_finite() && r > ink_right {
+                ink_right = r;
+            }
+            if bt.is_finite() && tp.is_finite() {
+                if !has_bounds {
+                    rel_bottom = bt;
+                    rel_top = tp;
+                    has_bounds = true;
+                } else {
+                    rel_bottom = rel_bottom.min(bt);
+                    rel_top = rel_top.max(tp);
+                }
+            }
+        }
+    }
+
+    Ok(MeasuredTextMetrics {
+        advance: sentinel_x.max(0.0),
+        ink_right: ink_right.max(0.0),
+        rel_bottom,
+        rel_top,
+    })
+}
+
+struct MeasuredSpanChars {
+    origin_x: f32,
+    baseline_y: f32,
+    /// Per-char `(origin_x, tight_right)` aligned with `span.text.chars()`.
+    char_positions: Vec<(f32, f32)>,
+}
+
+fn measure_span_char_origins(entry: &OpenEntry, page_index: usize, span: &TextSpan) -> MeasuredSpanChars {
+    let fallback_size = span.font.size_pt.clamp(4.0, 200.0);
+    let fallback_y = span.bbox.bottom + fallback_size * 0.21;
+    let span_chars: Vec<char> = span.text.chars().collect();
+    let fallback_positions = || {
+        let count = span_chars.len().max(1) as f32;
+        let step = span.bbox.width() / count;
+        (0..span_chars.len())
+            .map(|i| (span.bbox.left + step * i as f32, span.bbox.left + step * (i + 1) as f32))
+            .collect()
+    };
+
+    let Ok(page) = entry.doc.pages().get(page_index as PdfPageIndex) else {
+        return MeasuredSpanChars {
+            origin_x: span.bbox.left,
+            baseline_y: fallback_y,
+            char_positions: fallback_positions(),
+        };
+    };
+    let Ok(text_page) = page.text() else {
+        return MeasuredSpanChars {
+            origin_x: span.bbox.left,
+            baseline_y: fallback_y,
+            char_positions: fallback_positions(),
+        };
+    };
+
+    let search_rect = span.bbox.expanded(3.0);
+    let mut nearby: Vec<(char, f32, f32, f32)> = Vec::new();
+    for ch in text_page.chars().iter() {
+        let Some(c) = ch.unicode_char() else {
+            continue;
+        };
+        if c == '\r' || c == '\n' {
+            continue;
+        }
+        let Ok((ox, oy)) = ch.origin() else {
+            continue;
+        };
+        let ox = ox.value;
+        let oy = oy.value;
+        let inside = search_rect.contains(ox, oy)
+            || ch.loose_bounds().ok().is_some_and(|b| {
+                let cx = (b.left().value + b.right().value) * 0.5;
+                let cy = (b.bottom().value + b.top().value) * 0.5;
+                search_rect.contains(cx, cy)
+            });
+        if !inside {
+            continue;
+        }
+        let right = ch
+            .tight_bounds()
+            .ok()
+            .map(|b| b.right().value)
+            .unwrap_or(ox);
+        nearby.push((c, ox, oy, right));
+    }
+
+    // Match the contiguous char sequence for `span.text` (preferring the last match in painter's order).
+    let needle_len = span_chars.len();
+    if needle_len > 0 && nearby.len() >= needle_len {
+        for start in (0..=nearby.len() - needle_len).rev() {
+            let matches = nearby[start..start + needle_len]
+                .iter()
+                .zip(span_chars.iter())
+                .all(|((c, _, _, _), want)| c == want);
+            if matches {
+                let slice = &nearby[start..start + needle_len];
+                let origin_x = slice[0].1;
+                let baseline_y = slice[0].2;
+                let char_positions = slice.iter().map(|(_, ox, _, r)| (*ox, *r)).collect();
+                return MeasuredSpanChars {
+                    origin_x,
+                    baseline_y,
+                    char_positions,
+                };
+            }
+        }
+    }
+
+    if let Some((_, ox, oy, _)) = nearby.first() {
+        let origin_x = *ox;
+        let baseline_y = *oy;
+        let char_positions = if nearby.len() == needle_len {
+            nearby.iter().map(|(_, x, _, r)| (*x, *r)).collect()
+        } else {
+            fallback_positions()
+        };
+        return MeasuredSpanChars {
+            origin_x,
+            baseline_y,
+            char_positions,
+        };
+    }
+
+    MeasuredSpanChars {
+        origin_x: span.bbox.left,
+        baseline_y: fallback_y,
+        char_positions: fallback_positions(),
+    }
+}
+
+fn char_x_at(measured: &MeasuredSpanChars, span_bbox: PdfRect, total_chars: usize, idx: usize) -> f32 {
+    if let Some((ox, _)) = measured.char_positions.get(idx)
+        && ox.is_finite()
+    {
+        return *ox;
+    }
+    if total_chars == 0 {
+        return measured.origin_x;
+    }
+    if idx >= total_chars {
+        return span_bbox.right.max(measured.origin_x);
+    }
+    measured.origin_x + span_bbox.width() * (idx as f32 / total_chars as f32)
+}
+
+fn union_rect(a: PdfRect, b: PdfRect) -> PdfRect {
+    let a = a.normalized();
+    let b = b.normalized();
+    PdfRect::new(
+        a.left.min(b.left),
+        a.bottom.min(b.bottom),
+        a.right.max(b.right),
+        a.top.max(b.top),
+    )
+}
+
+fn segment_bounds(x: f32, y: f32, metrics: &MeasuredTextMetrics) -> PdfRect {
+    let right = x + metrics.advance.max(metrics.ink_right);
+    PdfRect::new(x, y + metrics.rel_bottom, right, y + metrics.rel_top).normalized()
+}
+
+fn style_changes_font_metrics(
+    orig_font: Standard14Font,
+    orig_size: f32,
+    new_font: Standard14Font,
+    new_size: f32,
+) -> bool {
+    orig_font != new_font || (orig_size - new_size).abs() > 0.05
+}
+
+fn finish_ocr_patch(
+    pdfium_slot: &mut Option<&'static Pdfium>,
+    doc_id: DocId,
+    entry: &mut OpenEntry,
+    page_index: usize,
+    patch: crate::ocr::OcrPatch,
+    page_cache: &Arc<Mutex<BitmapCache>>,
+    thumb_cache: &Arc<Mutex<BitmapCache>>,
+) -> Result<EditResult, AppError> {
+    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
+        if let Some(doc) = entry.lopdf_doc.as_mut() {
+            let _ = replace_page_content(doc, page_index, patch.before_content);
+        }
+        return Err(err);
+    }
+    entry.history.push_action(HistoryAction::Ocr(patch));
+    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
+    build_edit_result(entry, page_index)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn edit_entry_text_span(
     pdfium_slot: &mut Option<&'static Pdfium>,
@@ -1694,6 +2001,350 @@ fn edit_entry_text_span(
             ))
         })?;
 
+    // Check WinAnsi validity upfront so invalid characters fail before any mutation.
+    encode_winansi(new_text)?;
+
+    let total_chars = span.text.chars().count();
+    let partial_range = match style.and_then(|s| Some((s.selection_start?, s.selection_end?))) {
+        Some((start, end)) if start < end && end <= total_chars && new_text == span.text => {
+            if start > 0 || end < total_chars {
+                Some((start, end))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // Case A: Re-editing (or splitting) a span/segment inside an existing `/VoidTextPatch`.
+    if let Some(patch_id) = span.patch_id {
+        let lopdf_doc = ensure_lopdf_doc(entry)?;
+        if let Some((_, _, mut meta)) = parse_text_patch(lopdf_doc, page_index, patch_id)? {
+            let seg_idx = meta
+                .segments
+                .iter()
+                .position(|seg| seg.op_index.is_some() && seg.op_index == span.id.stream_op_index)
+                .or_else(|| {
+                    meta.segments
+                        .iter()
+                        .position(|seg| seg.text.trim() == span.text.trim())
+                });
+            if let Some(seg_idx) = seg_idx {
+                let target_seg = meta.segments[seg_idx].clone();
+                let (_, new_base_font) = resolve_fallback_standard_font(&span, style)?;
+                let new_font = Standard14Font::from_pdf_name(new_base_font);
+                let new_size = style
+                    .and_then(|s| s.font_size)
+                    .filter(|sz| sz.is_finite())
+                    .unwrap_or(target_seg.font_size)
+                    .clamp(4.0, 200.0);
+                let new_fg = style.and_then(|s| s.color_rgb).unwrap_or(target_seg.fg_rgb);
+
+                let pdfium = (*pdfium_slot)
+                    .ok_or_else(|| AppError::Renderer("PDFium is not initialized".to_string()))?;
+                let mut cover_union = meta.cover_rect;
+                let mut new_segs: Vec<PatchSegment> = Vec::new();
+                let shift_after: bool;
+                let mut cursor_x = target_seg.x;
+
+                if let Some((sel_start, sel_end)) = partial_range
+                    && let Some((prefix, selection, suffix)) =
+                        split_char_range(&span.text, sel_start, sel_end)
+                {
+                    let measured = measure_span_char_origins(entry, page_index, &span);
+                    let metrics_changed = style_changes_font_metrics(
+                        target_seg.font_family,
+                        target_seg.font_size,
+                        new_font,
+                        new_size,
+                    );
+                    let prefix_x = target_seg.x;
+                    let sel_x = if prefix.is_empty() {
+                        prefix_x
+                    } else {
+                        char_x_at(&measured, span.bbox, total_chars, sel_start)
+                    };
+                    if !prefix.is_empty() && !prefix.trim().is_empty() {
+                        let m = measure_standard14_metrics(
+                            pdfium,
+                            target_seg.font_family.pdf_name(),
+                            target_seg.font_size,
+                            prefix,
+                        )?;
+                        cover_union =
+                            union_rect(cover_union, segment_bounds(prefix_x, target_seg.y, &m).expanded(TEXT_COVER_BLEED_PT));
+                        new_segs.push(PatchSegment {
+                            text: prefix.to_string(),
+                            font_family: target_seg.font_family,
+                            font_size: target_seg.font_size,
+                            fg_rgb: target_seg.fg_rgb,
+                            x: prefix_x,
+                            y: target_seg.y,
+                            op_index: None,
+                        });
+                    }
+                    let sel_metrics = measure_standard14_metrics(
+                        pdfium,
+                        new_font.pdf_name(),
+                        new_size,
+                        selection,
+                    )?;
+                    if !selection.is_empty() && !selection.trim().is_empty() {
+                        cover_union = union_rect(
+                            cover_union,
+                            segment_bounds(sel_x, target_seg.y, &sel_metrics)
+                                .expanded(TEXT_COVER_BLEED_PT),
+                        );
+                        new_segs.push(PatchSegment {
+                            text: selection.to_string(),
+                            font_family: new_font,
+                            font_size: new_size,
+                            fg_rgb: new_fg,
+                            x: sel_x,
+                            y: target_seg.y,
+                            op_index: None,
+                        });
+                    }
+                    if !suffix.is_empty() {
+                        let suffix_x = if metrics_changed {
+                            let adv = if suffix.starts_with(char::is_whitespace) {
+                                sel_metrics.advance
+                            } else {
+                                sel_metrics.advance.max(sel_metrics.ink_right)
+                            };
+                            sel_x + adv
+                        } else {
+                            char_x_at(&measured, span.bbox, total_chars, sel_end)
+                        };
+                        let m = measure_standard14_metrics(
+                            pdfium,
+                            target_seg.font_family.pdf_name(),
+                            target_seg.font_size,
+                            suffix,
+                        )?;
+                        if !suffix.trim().is_empty() {
+                            cover_union = union_rect(
+                                cover_union,
+                                segment_bounds(suffix_x, target_seg.y, &m)
+                                    .expanded(TEXT_COVER_BLEED_PT),
+                            );
+                            new_segs.push(PatchSegment {
+                                text: suffix.to_string(),
+                                font_family: target_seg.font_family,
+                                font_size: target_seg.font_size,
+                                fg_rgb: target_seg.fg_rgb,
+                                x: suffix_x,
+                                y: target_seg.y,
+                                op_index: None,
+                            });
+                        }
+                        cursor_x = suffix_x + m.advance.max(m.ink_right);
+                        shift_after = metrics_changed;
+                    } else {
+                        cursor_x = sel_x + sel_metrics.advance.max(sel_metrics.ink_right);
+                        shift_after = metrics_changed;
+                    }
+                } else {
+                    let metrics_changed = target_seg.text != new_text
+                        || style_changes_font_metrics(
+                            target_seg.font_family,
+                            target_seg.font_size,
+                            new_font,
+                            new_size,
+                        );
+                    if !new_text.is_empty() {
+                        let m = measure_standard14_metrics(
+                            pdfium,
+                            new_font.pdf_name(),
+                            new_size,
+                            new_text,
+                        )?;
+                        cover_union = union_rect(
+                            cover_union,
+                            segment_bounds(target_seg.x, target_seg.y, &m)
+                                .expanded(TEXT_COVER_BLEED_PT),
+                        );
+                        new_segs.push(PatchSegment {
+                            text: new_text.to_string(),
+                            font_family: new_font,
+                            font_size: new_size,
+                            fg_rgb: new_fg,
+                            x: target_seg.x,
+                            y: target_seg.y,
+                            op_index: None,
+                        });
+                        cursor_x = target_seg.x + m.advance.max(m.ink_right);
+                    }
+                    shift_after = metrics_changed;
+                }
+
+                // Preserve following sibling segments untouched; only shift X if metrics/text changed.
+                let tail_start = seg_idx + 1;
+                let tail: Vec<PatchSegment> = meta.segments[tail_start..].to_vec();
+                let mut rebuilt = Vec::with_capacity(seg_idx + new_segs.len() + tail.len());
+                rebuilt.extend_from_slice(&meta.segments[..seg_idx]);
+                rebuilt.extend(new_segs);
+                for mut sib in tail {
+                    if shift_after {
+                        let m = measure_standard14_metrics(
+                            pdfium,
+                            sib.font_family.pdf_name(),
+                            sib.font_size,
+                            &sib.text,
+                        )?;
+                        sib.x = cursor_x;
+                        cover_union = union_rect(
+                            cover_union,
+                            segment_bounds(sib.x, sib.y, &m).expanded(TEXT_COVER_BLEED_PT),
+                        );
+                        cursor_x += m.advance.max(m.ink_right);
+                    }
+                    rebuilt.push(sib);
+                }
+
+                meta.cover_rect = cover_union;
+                meta.segments = rebuilt;
+                let lopdf_doc = ensure_lopdf_doc(entry)?;
+                let patch = replace_text_patch(lopdf_doc, page_index, patch_id, &meta)?;
+                return finish_ocr_patch(
+                    pdfium_slot,
+                    doc_id,
+                    entry,
+                    page_index,
+                    patch,
+                    page_cache,
+                    thumb_cache,
+                );
+            }
+        }
+    }
+
+    // Case B: Partial-run split on an unpatched span (3-segment Cover & Replace).
+    if let Some((sel_start, sel_end)) = partial_range
+        && let Some((prefix, selection, suffix)) = split_char_range(&span.text, sel_start, sel_end)
+    {
+        let bg_rgb = render_page_bgra_for_ocr(&entry.doc, &entry.meta, page_index)
+            .map(|raster| sample_page_bg_from_raster(&raster, span.bbox))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let (_, orig_base_font) = resolve_fallback_standard_font(&span, None)?;
+        let orig_font = Standard14Font::from_pdf_name(orig_base_font);
+        let orig_size = span.font.size_pt.clamp(4.0, 200.0);
+        let orig_fg = span.color_rgb.unwrap_or([0.0, 0.0, 0.0]);
+
+        let (_, new_base_font) = resolve_fallback_standard_font(&span, style)?;
+        let new_font = Standard14Font::from_pdf_name(new_base_font);
+        let new_size = style
+            .and_then(|s| s.font_size)
+            .filter(|sz| sz.is_finite())
+            .unwrap_or(orig_size)
+            .clamp(4.0, 200.0);
+        let new_fg = style.and_then(|s| s.color_rgb).unwrap_or(orig_fg);
+        let metrics_changed = style_changes_font_metrics(orig_font, orig_size, new_font, new_size);
+
+        let measured = measure_span_char_origins(entry, page_index, &span);
+        let pdfium = (*pdfium_slot)
+            .ok_or_else(|| AppError::Renderer("PDFium is not initialized".to_string()))?;
+
+        let mut cover_rect = span.bbox.expanded(TEXT_COVER_BLEED_PT);
+        let mut segments = Vec::with_capacity(3);
+        let baseline_y = measured.baseline_y;
+
+        if !prefix.is_empty() && !prefix.trim().is_empty() {
+            let m = measure_standard14_metrics(pdfium, orig_font.pdf_name(), orig_size, prefix)?;
+            cover_rect = union_rect(
+                cover_rect,
+                segment_bounds(measured.origin_x, baseline_y, &m).expanded(TEXT_COVER_BLEED_PT),
+            );
+            segments.push(PatchSegment {
+                text: prefix.to_string(),
+                font_family: orig_font,
+                font_size: orig_size,
+                fg_rgb: orig_fg,
+                x: measured.origin_x,
+                y: baseline_y,
+                op_index: None,
+            });
+        }
+
+        let sel_x = if prefix.is_empty() {
+            measured.origin_x
+        } else {
+            char_x_at(&measured, span.bbox, total_chars, sel_start)
+        };
+        let sel_metrics = measure_standard14_metrics(pdfium, new_font.pdf_name(), new_size, selection)?;
+        if !selection.is_empty() && !selection.trim().is_empty() {
+            cover_rect = union_rect(
+                cover_rect,
+                segment_bounds(sel_x, baseline_y, &sel_metrics).expanded(TEXT_COVER_BLEED_PT),
+            );
+            segments.push(PatchSegment {
+                text: selection.to_string(),
+                font_family: new_font,
+                font_size: new_size,
+                fg_rgb: new_fg,
+                x: sel_x,
+                y: baseline_y,
+                op_index: None,
+            });
+        }
+
+        if !suffix.is_empty() && !suffix.trim().is_empty() {
+            let suffix_x = if metrics_changed {
+                let adv = if suffix.starts_with(char::is_whitespace) {
+                    sel_metrics.advance
+                } else {
+                    sel_metrics.advance.max(sel_metrics.ink_right)
+                };
+                sel_x + adv
+            } else {
+                char_x_at(&measured, span.bbox, total_chars, sel_end)
+            };
+            let m = measure_standard14_metrics(pdfium, orig_font.pdf_name(), orig_size, suffix)?;
+            cover_rect = union_rect(
+                cover_rect,
+                segment_bounds(suffix_x, baseline_y, &m).expanded(TEXT_COVER_BLEED_PT),
+            );
+            segments.push(PatchSegment {
+                text: suffix.to_string(),
+                font_family: orig_font,
+                font_size: orig_size,
+                fg_rgb: orig_fg,
+                x: suffix_x,
+                y: baseline_y,
+                op_index: None,
+            });
+        }
+
+        let mut candidate_ops = Vec::new();
+        if span.id.stream_obj_id.is_none() && !span.is_ocr {
+            if let Some(op) = span.id.stream_op_index {
+                candidate_ops.push(op);
+            }
+            candidate_ops.extend_from_slice(&span.extra_stream_ops);
+        }
+        let lopdf_doc = ensure_lopdf_doc(entry)?;
+        let blank_ops = find_safe_blank_ops(lopdf_doc, page_index, &candidate_ops, &span.text);
+        let patch = cover_and_replace_text_segments(
+            lopdf_doc,
+            page_index,
+            cover_rect,
+            bg_rgb,
+            (measured.origin_x, baseline_y),
+            &segments,
+            &blank_ops,
+        )?;
+        return finish_ocr_patch(
+            pdfium_slot,
+            doc_id,
+            entry,
+            page_index,
+            patch,
+            page_cache,
+            thumb_cache,
+        );
+    }
+
+    // Case C: Full-span edit on an unpatched span (direct edit when safe, else Cover & Replace).
     let direct = if span.id.stream_op_index.is_some()
         && !span.is_merged_line
         && !matches!(span.editability, Editability::Unsupported { .. })
@@ -1740,28 +2391,66 @@ fn edit_entry_text_span(
                 .filter(|size| size.is_finite())
                 .unwrap_or(span.font.size_pt)
                 .clamp(4.0, 200.0);
-            let fg_rgb = style.and_then(|s| s.color_rgb).unwrap_or([0.0, 0.0, 0.0]);
-            let cover_style = OcrCoverStyle {
-                bg_rgb,
-                fg_rgb,
-                font_family: Standard14Font::from_pdf_name(base_font),
-                font_size,
+            let fg_rgb = style
+                .and_then(|s| s.color_rgb)
+                .or(span.color_rgb)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let measured = measure_span_char_origins(entry, page_index, &span);
+            let font_family = Standard14Font::from_pdf_name(base_font);
+            let mut cover_rect = span.bbox.expanded(TEXT_COVER_BLEED_PT);
+            let segments = if new_text.is_empty() {
+                Vec::new()
+            } else {
+                if let Some(pdfium) = *pdfium_slot
+                    && let Ok(m) =
+                        measure_standard14_metrics(pdfium, font_family.pdf_name(), font_size, new_text)
+                {
+                    cover_rect = union_rect(
+                        cover_rect,
+                        segment_bounds(measured.origin_x, measured.baseline_y, &m)
+                            .expanded(TEXT_COVER_BLEED_PT),
+                    );
+                }
+                vec![PatchSegment {
+                    text: new_text.to_string(),
+                    font_family,
+                    font_size,
+                    fg_rgb,
+                    x: measured.origin_x,
+                    y: measured.baseline_y,
+                    op_index: None,
+                }]
             };
+            let mut candidate_ops = Vec::new();
+            if span.id.stream_obj_id.is_none() && !span.is_ocr {
+                if let Some(op) = span.id.stream_op_index {
+                    candidate_ops.push(op);
+                }
+                candidate_ops.extend_from_slice(&span.extra_stream_ops);
+            }
             let lopdf_doc = ensure_lopdf_doc(entry)?;
-            cover_and_replace_text(lopdf_doc, page_index, span.bbox, new_text, &cover_style)?
+            let blank_ops = find_safe_blank_ops(lopdf_doc, page_index, &candidate_ops, &span.text);
+            cover_and_replace_text_segments(
+                lopdf_doc,
+                page_index,
+                cover_rect,
+                bg_rgb,
+                (measured.origin_x, measured.baseline_y),
+                &segments,
+                &blank_ops,
+            )?
         }
     };
 
-    if let Err(err) = reload_entry_from_lopdf(pdfium_slot, entry) {
-        if let Some(doc) = entry.lopdf_doc.as_mut() {
-            let _ = replace_page_content(doc, page_index, patch.before_content);
-        }
-        return Err(err);
-    }
-
-    entry.history.push_action(HistoryAction::Ocr(patch));
-    invalidate_page_caches(doc_id, page_index, page_cache, thumb_cache);
-    build_edit_result(entry, page_index)
+    finish_ocr_patch(
+        pdfium_slot,
+        doc_id,
+        entry,
+        page_index,
+        patch,
+        page_cache,
+        thumb_cache,
+    )
 }
 
 fn ocr_status_from_entry(
@@ -2403,10 +3092,23 @@ fn ensure_pdfium(slot: &mut Option<&'static Pdfium>) -> Result<&'static Pdfium, 
     if let Some(pdfium) = *slot {
         return Ok(pdfium);
     }
+    // pdfium-render binds once per process; share the leaked instance across workers.
+    static PDFIUM: OnceLock<&'static Pdfium> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(pdfium) = PDFIUM.get() {
+        *slot = Some(pdfium);
+        return Ok(pdfium);
+    }
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pdfium) = PDFIUM.get() {
+        *slot = Some(pdfium);
+        return Ok(pdfium);
+    }
     let library = crate::pdfium::locate_library()?;
     let bindings = Pdfium::bind_to_library(&library)?;
     // PDFium lives for the whole process; the worker may retry binding after an earlier failure.
     let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
+    let _ = PDFIUM.set(pdfium);
     *slot = Some(pdfium);
     Ok(pdfium)
 }

@@ -23,7 +23,7 @@ Thumbs.db
 opencode.json
 /e2e/
 .opencode/
-
+/scripts/
 # Temporary launch media
 demo-raw.mp4
 demo-social.mp4

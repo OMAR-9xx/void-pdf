@@ -15,7 +15,7 @@ pub use history::{DEFAULT_MAX_HISTORY, EditHistory, HistoryAction};
 pub use model::{
     AnnotationKind, Editability, FontInfo, FontMatchStatus, OutlineItem, PageAnnotation,
     PageTextMap, PdfRect, SearchMatch, TextSpan, TextSpanId, TextStyleOverride,
-    merge_same_line_rects,
+    merge_same_line_rects, split_char_range,
 };
 pub use mutate::{
     PageStreamPatch, apply_text_edit, apply_text_edit_styled, encode_winansi, replace_page_content,

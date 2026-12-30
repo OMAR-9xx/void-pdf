@@ -94,8 +94,8 @@ Grab the latest installer from [**GitHub Releases**](https://github.com/OMAR-9xx
 
 | Installer | Best For |
 |---|---|
-| `Void PDF_1.0.1_x64-setup.exe` (~6.3 MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
-| `Void PDF_1.0.1_x64_en-US.msi` (~9.3 MB) | Enterprise / MSI deployment |
+| `Void PDF_1.0.2_x64-setup.exe` (~6.3 MB) | Standard Windows 10/11 install (NSIS, registers `.pdf` association) |
+| `Void PDF_1.0.2_x64_en-US.msi` (~9.3 MB) | Enterprise / MSI deployment |
 
 `pdfium.dll` is bundled inside the installer—no extra runtimes or dependencies required.
 

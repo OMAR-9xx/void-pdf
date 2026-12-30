@@ -58,6 +58,7 @@ struct StreamTextOp {
     pos_y: f32,
     is_ocr: bool,
     is_skewed_italic: bool,
+    patch_id: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,8 +93,8 @@ pub fn extract_page_text(
     page_index: usize,
     lopdf_doc: Option<&Document>,
 ) -> Result<PageTextMap, AppError> {
-    let stream_ops = lopdf_doc
-        .and_then(|doc| inspect_page_stream_ops(doc, page_index))
+    let (stream_ops, patch_cover_rects) = lopdf_doc
+        .and_then(|doc| inspect_page_stream_ops_with_patches(doc, page_index))
         .unwrap_or_default();
 
     // Read text from the shared text page: `PdfPageText::for_object` / `PdfPageTextObject::text`
@@ -116,6 +117,7 @@ pub fn extract_page_text(
         let stream_op_index = matched_op.map(|op| op.op_index);
         let stream_obj_id = matched_op.and_then(|op| op.stream_obj_id);
         let is_ocr = matched_op.is_some_and(|op| op.is_ocr);
+        let patch_id = matched_op.and_then(|op| op.patch_id);
 
         let base_font = matched_op
             .and_then(|op| op.font_meta.as_ref())
@@ -182,7 +184,11 @@ pub fn extract_page_text(
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
             color_rgb: entry.color_rgb,
+            patch_id,
         };
+        if span.patch_id.is_none() && is_rect_mostly_covered(span.bbox, &patch_cover_rects) {
+            continue;
+        }
         push_merged_span(&mut spans, span);
     }
 
@@ -238,6 +244,11 @@ pub fn group_line_spans(spans: Vec<TextSpan>) -> Vec<TextSpan> {
 
 fn mergeable_line_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
     if prev.is_ocr || next.is_ocr || prev.id.stream_obj_id != next.id.stream_obj_id {
+        return None;
+    }
+    if (prev.patch_id.is_some() || next.patch_id.is_some())
+        && (prev.patch_id != next.patch_id || prev.id.stream_op_index != next.id.stream_op_index)
+    {
         return None;
     }
     let size = prev.font.size_pt.max(next.font.size_pt).max(1.0);
@@ -304,6 +315,8 @@ fn push_merged_span(spans: &mut Vec<TextSpan>, next: TextSpan) {
 fn mergeable_row_gap(prev: &TextSpan, next: &TextSpan) -> Option<bool> {
     if prev.id.stream_obj_id != next.id.stream_obj_id
         || prev.is_ocr != next.is_ocr
+        || prev.patch_id != next.patch_id
+        || (prev.patch_id.is_some() && prev.id.stream_op_index != next.id.stream_op_index)
         || prev.editability != next.editability
         || prev.font.base_font != next.font.base_font
         || prev.font.resource_name != next.font.resource_name
@@ -649,7 +662,35 @@ fn pos_distance(op: &StreamTextOp, bbox: PdfRect) -> f32 {
     (op.pos_x - bbox.left).hypot(op.pos_y - bbox.bottom)
 }
 
+fn is_rect_mostly_covered(rect: PdfRect, cover_rects: &[PdfRect]) -> bool {
+    if cover_rects.is_empty() {
+        return false;
+    }
+    let r = rect.normalized();
+    let area = r.area();
+    if area <= 0.0 || !area.is_finite() {
+        return false;
+    }
+    for cov in cover_rects {
+        let c = cov.normalized();
+        let ox = (r.right.min(c.right) - r.left.max(c.left)).max(0.0);
+        let oy = (r.top.min(c.top) - r.bottom.max(c.bottom)).max(0.0);
+        if (ox * oy) / area >= 0.75 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn inspect_page_stream_ops(doc: &Document, page_index: usize) -> Option<Vec<StreamTextOp>> {
+    inspect_page_stream_ops_with_patches(doc, page_index).map(|(ops, _)| ops)
+}
+
+fn inspect_page_stream_ops_with_patches(
+    doc: &Document,
+    page_index: usize,
+) -> Option<(Vec<StreamTextOp>, Vec<PdfRect>)> {
     let page_number = u32::try_from(page_index.checked_add(1)?).ok()?;
     let page_id = *doc.get_pages().get(&page_number)?;
     let content = doc.get_and_decode_page_content(page_id).ok()?;
@@ -659,6 +700,7 @@ fn inspect_page_stream_ops(doc: &Document, page_index: usize) -> Option<Vec<Stre
         .and_then(|(dict, _)| dict);
 
     let mut ops = Vec::new();
+    let mut cover_rects = Vec::new();
     let mut visited = HashSet::new();
     inspect_content_stream(
         doc,
@@ -667,10 +709,12 @@ fn inspect_page_stream_ops(doc: &Document, page_index: usize) -> Option<Vec<Stre
         None,
         IDENTITY_MATRIX,
         false,
+        None,
         &mut visited,
         &mut ops,
+        &mut cover_rects,
     );
-    Some(ops)
+    Some((ops, cover_rects))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,8 +725,10 @@ fn inspect_content_stream(
     stream_obj_id: Option<(u32, u16)>,
     initial_ctm: [f32; 6],
     initial_is_ocr: bool,
+    initial_patch_id: Option<i64>,
     visited: &mut HashSet<ObjectId>,
     out: &mut Vec<StreamTextOp>,
+    cover_rects: &mut Vec<PdfRect>,
 ) {
     let font_dicts = collect_font_dicts(doc, resources);
     // Cache per-resource font inspection and encoding decoding: glyph-per-object PDFs
@@ -704,6 +750,7 @@ fn inspect_content_stream(
     };
     let mut state_stack: Vec<GraphicsState> = Vec::new();
     let mut marked_ocr_stack: Vec<bool> = vec![initial_is_ocr];
+    let mut marked_patch_stack: Vec<Option<i64>> = vec![initial_patch_id];
     let mut tm = IDENTITY_MATRIX;
     let mut tlm = IDENTITY_MATRIX;
 
@@ -713,10 +760,33 @@ fn inspect_content_stream(
                 let is_void_ocr = op.operator == "BDC"
                     && matches!(op.operands.first(), Some(Object::Name(n)) if n == b"VoidOcr");
                 marked_ocr_stack.push(is_void_ocr);
+                let patch_id = if op.operator == "BDC"
+                    && matches!(op.operands.first(), Some(Object::Name(n)) if n == b"VoidTextPatch")
+                    && let Some(Object::Dictionary(dict)) = op.operands.get(1)
+                {
+                    if let Ok(Object::Array(arr)) = dict.get(b"CoverRect")
+                        && arr.len() >= 4
+                        && let (Some(l), Some(b), Some(r), Some(t)) = (
+                            number_value(&arr[0]),
+                            number_value(&arr[1]),
+                            number_value(&arr[2]),
+                            number_value(&arr[3]),
+                        )
+                    {
+                        cover_rects.push(PdfRect::new(l, b, r, t).normalized());
+                    }
+                    dict.get(b"Id").ok().and_then(|o| o.as_i64().ok())
+                } else {
+                    None
+                };
+                marked_patch_stack.push(patch_id);
             }
             "EMC" => {
                 if marked_ocr_stack.len() > 1 {
                     marked_ocr_stack.pop();
+                }
+                if marked_patch_stack.len() > 1 {
+                    marked_patch_stack.pop();
                 }
             }
             "q" => state_stack.push(state.clone()),
@@ -807,6 +877,7 @@ fn inspect_content_stream(
                     pos_y,
                     is_ocr: marked_ocr_stack.iter().any(|v| *v),
                     is_skewed_italic,
+                    patch_id: marked_patch_stack.iter().rev().copied().flatten().next(),
                 });
             }
             "Do" => {
@@ -852,6 +923,7 @@ fn inspect_content_stream(
                             })
                             .or(resources);
                         let inherited_ocr = marked_ocr_stack.iter().any(|v| *v);
+                        let inherited_patch = marked_patch_stack.iter().rev().copied().flatten().next();
                         inspect_content_stream(
                             doc,
                             &form_content,
@@ -859,8 +931,10 @@ fn inspect_content_stream(
                             Some(xobj_id),
                             nested_ctm,
                             inherited_ocr,
+                            inherited_patch,
                             visited,
                             out,
+                            cover_rects,
                         );
                     }
                 }
@@ -1242,6 +1316,7 @@ mod tests {
             extra_stream_ops: Vec::new(),
             is_merged_line: false,
             color_rgb: None,
+            patch_id: None,
         }
     }
 

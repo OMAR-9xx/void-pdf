@@ -21,6 +21,7 @@ import {
   pdfRectToOverlayStyle,
   shouldCommitSpanText,
   unsupportedReason,
+  utf16ToScalarIndex,
 } from "../state/editOverlay";
 import type {
   PageAnnotation,
@@ -151,6 +152,7 @@ export function findBestSpanForSelection(
 export function spanKeyFor(id: TextSpanId): string {
   return `${id.page_index}:${id.object_index}`;
 }
+
 
 /**
  * Per-page inline text editing layer mounted only while `editMode` is enabled.
@@ -772,13 +774,33 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     onChangeEditColor("custom");
   };
 
-  const buildStyleOverride = (): TextStyleOverride | null => {
+  const buildStyleOverride = (
+    value: string,
+    selection: { start: number; end: number } | null,
+  ): TextStyleOverride | null => {
     const hasFont = overrides.fontFamily !== undefined;
     const hasSize = overrides.fontSize !== undefined;
     const hasColor = overrides.colorId !== undefined;
     const hasBold = overrides.bold !== undefined;
     const hasItalic = overrides.italic !== undefined;
     if (!hasFont && !hasSize && !hasColor && !hasBold && !hasItalic) return null;
+    let selectionStart: number | null = null;
+    let selectionEnd: number | null = null;
+    // Partial-range styling only applies to untouched text; UTF-16 offsets -> Unicode scalars.
+    if (
+      value === span.text &&
+      selection &&
+      selection.end > selection.start &&
+      selection.end - selection.start < value.length
+    ) {
+      const scalarStart = utf16ToScalarIndex(value, selection.start);
+      const scalarEnd = utf16ToScalarIndex(value, selection.end);
+      const scalarCount = Array.from(value).length;
+      if (scalarStart >= 0 && scalarEnd > scalarStart && scalarEnd <= scalarCount) {
+        selectionStart = scalarStart;
+        selectionEnd = scalarEnd;
+      }
+    }
     return {
       font_family: overrides.fontFamily ?? null,
       font_size: overrides.fontSize ?? null,
@@ -788,11 +810,25 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           : null,
       bold: hasBold ? (overrides.bold ?? null) : null,
       italic: hasItalic ? (overrides.italic ?? null) : null,
+      selection_start: selectionStart,
+      selection_end: selectionEnd,
     };
   };
 
   const baseSpanColorHex =
     span.color_rgb && span.color_rgb.length === 3 ? rgbToHex(span.color_rgb) : "#111111";
+  // Partial-selection overrides only style the selected substring in the PDF, so the
+  // whole inline <input> must keep its original style instead of repainting everything.
+  const liveInput = inputRef.current;
+  const selectionAtRender =
+    liveInput && liveInput.selectionStart !== null && liveInput.selectionEnd !== null
+      ? { start: liveInput.selectionStart, end: liveInput.selectionEnd }
+      : lastSelectionRef.current;
+  const hasPartialSelection =
+    draft === span.text &&
+    selectionAtRender !== null &&
+    selectionAtRender.end > selectionAtRender.start &&
+    selectionAtRender.end - selectionAtRender.start < draft.length;
   const previewColorHex =
     overrides.colorId !== undefined
       ? rgbToHex(resolveEditColorRgb(overrides.colorId, overrides.colorHex ?? customColorHex))
@@ -801,12 +837,22 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
   const previewBold = overrides.bold ?? spanBold;
   const previewItalic = overrides.italic ?? spanItalic;
   const previewSize = overrides.fontSize ?? span.font.size_pt;
+  const inputColorHex = hasPartialSelection ? baseSpanColorHex : previewColorHex;
+  const inputFontFamily = hasPartialSelection ? spanFamily : previewFontFamily;
+  const inputBold = hasPartialSelection ? spanBold : previewBold;
+  const inputItalic = hasPartialSelection ? spanItalic : previewItalic;
+  const inputSize = hasPartialSelection ? span.font.size_pt : previewSize;
 
   const finishCommit = async (value: string) => {
     if (finishedRef.current) return;
     finishedRef.current = true;
 
-    const style = buildStyleOverride();
+    const input = inputRef.current;
+    const liveSelection =
+      input && input.selectionStart !== null && input.selectionEnd !== null
+        ? { start: input.selectionStart, end: input.selectionEnd }
+        : null;
+    const style = buildStyleOverride(value, lastSelectionRef.current ?? liveSelection);
     if (!style && !shouldCommitSpanText(span.text, value)) {
       onSelectSpan(null);
       return;
@@ -883,7 +929,7 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
     );
   }, [isEditing, zoom, rect.leftPct, rect.topPct, rect.widthPct, rect.heightPct]);
 
-  const scaledFontPx = Math.max(10, Math.round(previewSize * zoom * 0.85));
+  const scaledFontPx = Math.max(10, Math.round(inputSize * zoom * 0.85));
 
   if (isEditing) {
     return (
@@ -1047,10 +1093,10 @@ const SpanOverlayItem = memo(function SpanOverlayItem({
           }}
           style={{
             fontSize: `${scaledFontPx}px`,
-            fontFamily: previewFontFamily ? fontFamilyCss(previewFontFamily) : undefined,
-            fontWeight: previewBold ? 700 : undefined,
-            fontStyle: previewItalic ? "italic" : undefined,
-            color: previewColorHex,
+            fontFamily: inputFontFamily ? fontFamilyCss(inputFontFamily) : undefined,
+            fontWeight: inputBold ? 700 : undefined,
+            fontStyle: inputItalic ? "italic" : undefined,
+            color: inputColorHex,
             backgroundColor: "#ffffff",
             caretColor: "#111111",
             userSelect: "text",
