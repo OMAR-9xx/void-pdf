@@ -236,6 +236,15 @@ export function App() {
   const savingDocIdsRef = useRef<Set<number>>(new Set());
   const tabsRef = useRef(tabsState.tabs);
   tabsRef.current = tabsState.tabs;
+  // Mirror of tabsState.activeDocId so zoom-hot-path callbacks can read the
+  // active doc without depending on `activeTab` (which changes identity on
+  // every zoom frame and would re-render memoized children each frame).
+  const activeDocIdRef = useRef<number | null>(tabsState.activeDocId);
+  activeDocIdRef.current = tabsState.activeDocId;
+  const getActiveTabRef = useCallback(
+    () => tabsRef.current.find((tab) => tab.docId === activeDocIdRef.current) ?? null,
+    [],
+  );
 
   const refreshOcrLanguages = useCallback(() => {
     if (!isTauriRuntime() && !isDemoMode()) {
@@ -558,12 +567,13 @@ export function App() {
 
   const handleGoToPage = useCallback(
     (pageIndex: number) => {
-      if (!activeTab) return;
-      const clamped = Math.min(Math.max(0, activeTab.pages.length - 1), Math.max(0, pageIndex));
+      const tab = getActiveTabRef();
+      if (!tab) return;
+      const clamped = Math.min(Math.max(0, tab.pages.length - 1), Math.max(0, pageIndex));
       reqSeqRef.current += 1;
       setJumpRequest({ seq: reqSeqRef.current, pageIndex: clamped });
     },
-    [activeTab],
+    [getActiveTabRef],
   );
 
   const issueZoom = useCallback((kind: ZoomRequest["kind"], value?: number) => {
@@ -585,15 +595,17 @@ export function App() {
 
   const handleSelectViewMode = useCallback(
     (viewMode: ViewMode) => {
-      if (!activeTab) return;
-      dispatch({ type: "setViewMode", docId: activeTab.docId, viewMode });
+      const docId = activeDocIdRef.current;
+      if (docId === null) return;
+      dispatch({ type: "setViewMode", docId, viewMode });
     },
-    [activeTab],
+    [],
   );
 
   const handleToggleEditMode = useCallback(() => {
-    if (!activeTab) return;
-    if (!activeTab.editMode) {
+    const tab = getActiveTabRef();
+    if (!tab) return;
+    if (!tab.editMode) {
       // Capture any active Reading Mode selection before switching to Edit Mode.
       const sel = typeof window !== "undefined" ? window.getSelection() : null;
       const selectedText = sel?.toString().trim() ?? "";
@@ -607,7 +619,7 @@ export function App() {
         if (layerEl) {
           const testId = layerEl.getAttribute("data-testid") ?? "";
           const pageIndex = Number.parseInt(testId.replace("text-selection-layer-", ""), 10);
-          const page = Number.isFinite(pageIndex) ? activeTab.pages[pageIndex] : undefined;
+          const page = Number.isFinite(pageIndex) ? tab.pages[pageIndex] : undefined;
           if (page) {
             const layerRect = layerEl.getBoundingClientRect();
             const selRect = range.getBoundingClientRect();
@@ -629,7 +641,7 @@ export function App() {
               };
             }
             setPendingEditSelection({
-              docId: activeTab.docId,
+              docId: tab.docId,
               pageIndex,
               selectedText,
               rect,
@@ -642,14 +654,15 @@ export function App() {
     } else {
       setPendingEditSelection(null);
     }
-    dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: !activeTab.editMode });
-  }, [activeTab]);
+    dispatch({ type: "setEditMode", docId: tab.docId, editMode: !tab.editMode });
+  }, [getActiveTabRef]);
 
   const handleExitEditMode = useCallback(() => {
-    if (!activeTab) return;
+    const docId = activeDocIdRef.current;
+    if (docId === null) return;
     setActiveSpanKey(null);
-    dispatch({ type: "setEditMode", docId: activeTab.docId, editMode: false });
-  }, [activeTab]);
+    dispatch({ type: "setEditMode", docId, editMode: false });
+  }, []);
 
   const applyEditResult = useCallback((docId: number, result: EditResult) => {
     const key = `${docId}:${result.page_index}`;
@@ -859,8 +872,9 @@ export function App() {
 
   const runOcrForPages = useCallback(
     async (pageIndices: number[], languageTag: string) => {
-      if (!activeTab || ocrProgress || pageIndices.length === 0) return;
-      const docId = activeTab.docId;
+      const tab = getActiveTabRef();
+      if (!tab || ocrProgress || pageIndices.length === 0) return;
+      const docId = tab.docId;
       setOcrProgress({
         docId,
         current: 0,
@@ -894,13 +908,14 @@ export function App() {
         setOcrProgress(null);
       }
     },
-    [activeTab, ocrProgress, applyEditResult],
+    [getActiveTabRef, ocrProgress, applyEditResult],
   );
 
   const handleRecognizeText = useCallback(() => {
-    if (!activeTab || ocrProgress) return;
-    const docId = activeTab.docId;
-    const pageIndex = activeTab.currentPage;
+    const tab = getActiveTabRef();
+    if (!tab || ocrProgress) return;
+    const docId = tab.docId;
+    const pageIndex = tab.currentPage;
     void detectPageOcrStatusCommand(docId, pageIndex)
       .then((status) => {
         if (status.has_ocr_layer) {
@@ -916,7 +931,7 @@ export function App() {
       .catch(() => {
         void runOcrForPages([pageIndex], ocrLanguage);
       });
-  }, [activeTab, ocrProgress, ocrLanguage, runOcrForPages]);
+  }, [getActiveTabRef, ocrProgress, ocrLanguage, runOcrForPages]);
 
   const handleCancelOcr = useCallback(() => {
     if (!ocrProgress) return;
@@ -930,21 +945,23 @@ export function App() {
   }, []);
 
   const handleDismissScannedBanner = useCallback(() => {
-    if (!activeTab) return;
-    setDismissedScanTabs((prev) => ({ ...prev, [activeTab.docId]: true }));
-  }, [activeTab]);
+    const docId = activeDocIdRef.current;
+    if (docId === null) return;
+    setDismissedScanTabs((prev) => ({ ...prev, [docId]: true }));
+  }, []);
 
   const handleQuickAnnotate = useCallback(
     (pageIndex: number, kind: AnnotationKind, rects: PdfRect[]) => {
-      if (!activeTab || rects.length === 0) return;
+      const docId = activeDocIdRef.current;
+      if (docId === null || rects.length === 0) return;
       const colorRgb = resolveEditColorRgb(editColorId, customColorHex);
-      void addAnnotationCommand(activeTab.docId, pageIndex, kind, rects, colorRgb)
-        .then((res) => applyEditResult(activeTab.docId, res.edit))
+      void addAnnotationCommand(docId, pageIndex, kind, rects, colorRgb)
+        .then((res) => applyEditResult(docId, res.edit))
         .catch((err) => {
-          dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+          dispatch({ type: "setError", docId, error: formatError(err) });
         });
     },
-    [activeTab, editColorId, customColorHex, applyEditResult],
+    [editColorId, customColorHex, applyEditResult],
   );
 
   /** Stores a freshly picked custom color globally and remembers it across sessions. */
@@ -1035,8 +1052,8 @@ export function App() {
 
   const handleRotatePage = useCallback(
     (pageIndex: number) => {
-      if (!activeTab) return;
-      const docId = activeTab.docId;
+      const docId = activeDocIdRef.current;
+      if (docId === null) return;
       const key = `${docId}:${pageIndex}`;
       const nextDelta = ((rotationPendingDeltaRef.current.get(key) ?? 0) + 90) % 360;
       rotationPendingDeltaRef.current.set(key, nextDelta);
@@ -1088,18 +1105,19 @@ export function App() {
       }, 180);
       rotationTimersRef.current.set(key, timer);
     },
-    [activeTab, invalidatePageCache],
+    [invalidatePageCache],
   );
 
   const handleRotateActivePage = useCallback(() => {
-    if (!activeTab) return;
-    handleRotatePage(activeTab.currentPage);
-  }, [activeTab, handleRotatePage]);
+    const tab = getActiveTabRef();
+    if (!tab) return;
+    handleRotatePage(tab.currentPage);
+  }, [getActiveTabRef, handleRotatePage]);
 
   const handleDeletePage = useCallback(
     (pageIndex: number) => {
-      if (!activeTab) return;
-      const docId = activeTab.docId;
+      const docId = activeDocIdRef.current;
+      if (docId === null) return;
       void deletePagesCommand(docId, [pageIndex])
         .then((pages) => {
           invalidateDocTextCache(docId);
@@ -1118,13 +1136,13 @@ export function App() {
           dispatch({ type: "setError", docId, error: formatError(err) });
         });
     },
-    [activeTab, invalidateDocTextCache],
+    [invalidateDocTextCache],
   );
 
   const handleReorderPages = useCallback(
     (newOrder: number[]) => {
-      if (!activeTab) return;
-      const docId = activeTab.docId;
+      const docId = activeDocIdRef.current;
+      if (docId === null) return;
       void reorderPagesCommand(docId, newOrder)
         .then((pages) => {
           invalidateDocTextCache(docId);
@@ -1138,7 +1156,7 @@ export function App() {
           dispatch({ type: "setError", docId, error: formatError(err) });
         });
     },
-    [activeTab, invalidateDocTextCache],
+    [invalidateDocTextCache],
   );
 
   const handleConfirmSplit = useCallback(
@@ -1180,30 +1198,32 @@ export function App() {
   );
 
   const handleExportPng = useCallback(async () => {
-    if (!activeTab) return;
+    const tab = getActiveTabRef();
+    if (!tab) return;
     try {
-      const stem = activeTab.title.replace(/\.pdf$/i, "");
-      const picked = await pickSavePngPathCommand(`${stem}-page-${activeTab.currentPage + 1}.png`);
+      const stem = tab.title.replace(/\.pdf$/i, "");
+      const picked = await pickSavePngPathCommand(`${stem}-page-${tab.currentPage + 1}.png`);
       if (!picked) return;
-      await exportPagePngCommand(activeTab.docId, activeTab.currentPage, 2.5, picked);
+      await exportPagePngCommand(tab.docId, tab.currentPage, 2.5, picked);
     } catch (err) {
-      dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+      dispatch({ type: "setError", docId: tab.docId, error: formatError(err) });
     }
-  }, [activeTab]);
+  }, [getActiveTabRef]);
 
   const handlePrint = useCallback(async () => {
-    if (!activeTab || printing) return;
+    const tab = getActiveTabRef();
+    if (!tab || printing) return;
     // Mount and fully load every page before opening the print dialog, otherwise
     // virtualization/single-page view would print placeholders or one page only.
     setPrinting(true);
     try {
       await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-      await waitForPrintImages(activeTab.pages.length);
+      await waitForPrintImages(tab.pages.length);
       window.print();
     } finally {
       setPrinting(false);
     }
-  }, [activeTab, printing]);
+  }, [getActiveTabRef, printing]);
 
   const handleOpenRecentFile = useCallback(
     (path: string) => {
@@ -1227,33 +1247,36 @@ export function App() {
 
   const handleSelectViewLayout = useCallback(
     (viewLayout: ViewLayout) => {
-      if (!activeTab) return;
-      dispatch({ type: "setViewLayout", docId: activeTab.docId, viewLayout });
+      const docId = activeDocIdRef.current;
+      if (docId === null) return;
+      dispatch({ type: "setViewLayout", docId, viewLayout });
     },
-    [activeTab],
+    [],
   );
 
   const handleUndo = useCallback(async () => {
-    if (!activeTab || !activeTab.canUndo) return;
+    const tab = getActiveTabRef();
+    if (!tab || !tab.canUndo) return;
     setActiveSpanKey(null);
     try {
-      const result = await undoDocumentCommand(activeTab.docId);
-      applyEditResult(activeTab.docId, result);
+      const result = await undoDocumentCommand(tab.docId);
+      applyEditResult(tab.docId, result);
     } catch (err) {
-      dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+      dispatch({ type: "setError", docId: tab.docId, error: formatError(err) });
     }
-  }, [activeTab, applyEditResult]);
+  }, [getActiveTabRef, applyEditResult]);
 
   const handleRedo = useCallback(async () => {
-    if (!activeTab || !activeTab.canRedo) return;
+    const tab = getActiveTabRef();
+    if (!tab || !tab.canRedo) return;
     setActiveSpanKey(null);
     try {
-      const result = await redoDocumentCommand(activeTab.docId);
-      applyEditResult(activeTab.docId, result);
+      const result = await redoDocumentCommand(tab.docId);
+      applyEditResult(tab.docId, result);
     } catch (err) {
-      dispatch({ type: "setError", docId: activeTab.docId, error: formatError(err) });
+      dispatch({ type: "setError", docId: tab.docId, error: formatError(err) });
     }
-  }, [activeTab, applyEditResult]);
+  }, [getActiveTabRef, applyEditResult]);
 
   const saveTab = useCallback(async (tab: DocumentTab, saveAs: boolean): Promise<boolean> => {
     if (savingDocIdsRef.current.has(tab.docId)) return false;
@@ -1289,9 +1312,10 @@ export function App() {
   }, []);
 
   const handleSave = useCallback(() => {
-    if (!activeTab) return;
-    void saveTab(activeTab, false);
-  }, [activeTab, saveTab]);
+    const tab = getActiveTabRef();
+    if (!tab) return;
+    void saveTab(tab, false);
+  }, [getActiveTabRef, saveTab]);
 
   const dirtyTabs = useMemo(
     () => tabsState.tabs.filter((tab) => tab.isDirty),
@@ -1334,9 +1358,10 @@ export function App() {
   }, []);
 
   const handleSaveAs = useCallback(() => {
-    if (!activeTab) return;
-    void saveTab(activeTab, true);
-  }, [activeTab, saveTab]);
+    const tab = getActiveTabRef();
+    if (!tab) return;
+    void saveTab(tab, true);
+  }, [getActiveTabRef, saveTab]);
 
   const handleConfirmSaveAndClose = useCallback(async () => {
     if (!pendingCloseTab) return;
@@ -1387,9 +1412,9 @@ export function App() {
   }, []);
 
   const handleFocusSearch = useCallback(() => {
-    if (!activeTab) return;
+    if (activeDocIdRef.current === null) return;
     setSearchFocusSeq((prev) => prev + 1);
-  }, [activeTab]);
+  }, []);
 
   const handleChangeSearchQuery = useCallback(
     (next: string) => {
@@ -1459,14 +1484,15 @@ export function App() {
   const handleToolAction = useCallback(
     (action: "split" | "merge" | "deletePage") => {
       if (action === "split") {
-        if (activeTab) setActiveModal("split");
+        if (activeDocIdRef.current !== null) setActiveModal("split");
       } else if (action === "merge") {
         setActiveModal("merge");
       } else if (action === "deletePage") {
-        if (activeTab) handleDeletePage(activeTab.currentPage);
+        const tab = getActiveTabRef();
+        if (tab) handleDeletePage(tab.currentPage);
       }
     },
-    [activeTab, handleDeletePage],
+    [getActiveTabRef, handleDeletePage],
   );
 
   const jumpToSearchMatch = useCallback(
@@ -1536,12 +1562,79 @@ export function App() {
   );
 
   const handleDismissError = useCallback(() => {
-    if (activeTab?.error) {
-      dispatch({ type: "setError", docId: activeTab.docId, error: null });
+    const tab = getActiveTabRef();
+    if (tab?.error) {
+      dispatch({ type: "setError", docId: tab.docId, error: null });
     } else {
       setGlobalError(null);
     }
-  }, [activeTab]);
+  }, [getActiveTabRef]);
+
+  // Stable wrappers so memoized chrome (top bar, pill, banner) can skip
+  // re-rendering on zoom/scroll frames where only tab.zoom changes.
+  const handleOpenFileAction = useCallback(() => {
+    void handleOpenFile();
+  }, [handleOpenFile]);
+  const handleExportPngAction = useCallback(() => {
+    void handleExportPng();
+  }, [handleExportPng]);
+  const handleUndoAction = useCallback(() => {
+    void handleUndo();
+  }, [handleUndo]);
+  const handleRedoAction = useCallback(() => {
+    void handleRedo();
+  }, [handleRedo]);
+  const handleCloseTabAction = useCallback(() => {
+    const docId = activeDocIdRef.current;
+    if (docId !== null) handleCloseTab(docId);
+  }, [handleCloseTab]);
+  const handleOpenShortcutsModal = useCallback(() => setActiveModal("shortcuts"), []);
+  const handleOpenReportBugModal = useCallback(() => setActiveModal("reportBug"), []);
+  const handleOpenAboutModal = useCallback(() => setActiveModal("about"), []);
+  const handleRunOcrThisPage = useCallback(() => {
+    const tab = getActiveTabRef();
+    if (tab) void runOcrForPages([tab.currentPage], ocrLanguage);
+  }, [getActiveTabRef, runOcrForPages, ocrLanguage]);
+  const handleRunOcrAllPages = useCallback(() => {
+    const tab = getActiveTabRef();
+    if (tab) {
+      void runOcrForPages(
+        Array.from({ length: tab.pages.length }, (_, index) => index),
+        ocrLanguage,
+      );
+    }
+  }, [getActiveTabRef, runOcrForPages, ocrLanguage]);
+  const handlePrevPage = useCallback(() => {
+    const tab = getActiveTabRef();
+    if (tab && tab.currentPage > 0) handleGoToPage(tab.currentPage - 1);
+  }, [getActiveTabRef, handleGoToPage]);
+  const handleNextPage = useCallback(() => {
+    const tab = getActiveTabRef();
+    if (tab && tab.currentPage + 1 < tab.pages.length) handleGoToPage(tab.currentPage + 1);
+  }, [getActiveTabRef, handleGoToPage]);
+  const handleFirstPage = useCallback(() => handleGoToPage(0), [handleGoToPage]);
+  const handleLastPage = useCallback(() => {
+    const tab = getActiveTabRef();
+    if (tab) handleGoToPage(tab.pages.length - 1);
+  }, [getActiveTabRef, handleGoToPage]);
+
+  // The tab strip only renders identity fields; keying the projection on a
+  // signature keeps the array stable across zoom/scroll updates (which mint a
+  // new tab object every frame) so UnifiedTopBar's memo can hold.
+  const tabBarSignature = tabsState.tabs
+    .map((tab) => `${tab.docId}\u0000${tab.path}\u0000${tab.title}\u0000${tab.isDirty ? 1 : 0}`)
+    .join("\u0001");
+  const tabBarTabs = useMemo(
+    () =>
+      tabsState.tabs.map((tab) => ({
+        docId: tab.docId,
+        path: tab.path,
+        title: tab.title,
+        isDirty: tab.isDirty,
+      })),
+    // tabBarSignature covers every field the top bar reads from tabs.
+    [tabBarSignature],
+  );
 
   useFileDrop({
     onHoverChange: setDragHover,
@@ -1553,56 +1646,47 @@ export function App() {
       hasDoc: activeTab !== null,
       editMode: activeTab?.editMode ?? false,
       hasActiveSpanEditor: activeSpanKey !== null,
-      onOpen: () => void handleOpenFile(),
-      onCloseTab: () => {
-        if (activeTab) handleCloseTab(activeTab.docId);
-      },
+      onOpen: handleOpenFileAction,
+      onCloseTab: handleCloseTabAction,
       onCycleTab: handleCycleTab,
       onToggleEditMode: handleToggleEditMode,
       onFind: handleFocusSearch,
       onPrint: handlePrint,
       onSave: handleSave,
       onSaveAs: handleSaveAs,
-      onUndo: () => void handleUndo(),
-      onRedo: () => void handleRedo(),
+      onUndo: handleUndoAction,
+      onRedo: handleRedoAction,
       onEscapeEdit: handleExitEditMode,
       onZoomIn: handleZoomIn,
       onZoomOut: handleZoomOut,
       onZoomReset: handleZoomReset,
-      onPrevPage: () => {
-        if (activeTab && activeTab.currentPage > 0) {
-          handleGoToPage(activeTab.currentPage - 1);
-        }
-      },
-      onNextPage: () => {
-        if (activeTab && activeTab.currentPage + 1 < activeTab.pages.length) {
-          handleGoToPage(activeTab.currentPage + 1);
-        }
-      },
-      onFirstPage: () => handleGoToPage(0),
-      onLastPage: () => {
-        if (activeTab) handleGoToPage(activeTab.pages.length - 1);
-      },
+      onPrevPage: handlePrevPage,
+      onNextPage: handleNextPage,
+      onFirstPage: handleFirstPage,
+      onLastPage: handleLastPage,
       onCycleTheme: cycleTheme,
     }),
     [
       activeTab,
       activeSpanKey,
-      handleOpenFile,
-      handleCloseTab,
+      handleOpenFileAction,
+      handleCloseTabAction,
       handleCycleTab,
       handleToggleEditMode,
       handleFocusSearch,
       handlePrint,
       handleSave,
       handleSaveAs,
-      handleUndo,
-      handleRedo,
+      handleUndoAction,
+      handleRedoAction,
       handleExitEditMode,
       handleZoomIn,
       handleZoomOut,
       handleZoomReset,
-      handleGoToPage,
+      handlePrevPage,
+      handleNextPage,
+      handleFirstPage,
+      handleLastPage,
       cycleTheme,
     ],
   );
@@ -1613,7 +1697,7 @@ export function App() {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-primary">
       <UnifiedTopBar
-        tabs={tabsState.tabs}
+        tabs={tabBarTabs}
         activeDocId={tabsState.activeDocId}
         sidebarOpen={sidebarOpen}
         theme={theme}
@@ -1628,16 +1712,16 @@ export function App() {
         onToggleSidebar={handleToggleSidebar}
         onSelectTab={handleSelectTab}
         onCloseTab={handleCloseTab}
-        onOpenFile={() => void handleOpenFile()}
+        onOpenFile={handleOpenFileAction}
         recentFiles={recentFiles}
         onOpenRecentFile={handleOpenRecentFile}
         onClearRecentFiles={handleClearRecentFiles}
-        onExportPng={() => void handleExportPng()}
+        onExportPng={handleExportPngAction}
         onPrint={handlePrint}
         onSave={handleSave}
         onSaveAs={handleSaveAs}
-        onUndo={() => void handleUndo()}
-        onRedo={() => void handleRedo()}
+        onUndo={handleUndoAction}
+        onRedo={handleRedoAction}
         onFind={handleFocusSearch}
         onToggleEditMode={handleToggleEditMode}
         onToolAction={handleToolAction}
@@ -1645,9 +1729,9 @@ export function App() {
         settings={settings}
         onChangeTheme={setTheme}
         onChangeSettings={handleChangeSettings}
-        onOpenShortcuts={() => setActiveModal("shortcuts")}
-        onOpenReportBug={() => setActiveModal("reportBug")}
-        onOpenAbout={() => setActiveModal("about")}
+        onOpenShortcuts={handleOpenShortcutsModal}
+        onOpenReportBug={handleOpenReportBugModal}
+        onOpenAbout={handleOpenAboutModal}
         onChangeSearchQuery={handleChangeSearchQuery}
         onToggleSearchCase={handleToggleSearchCase}
         onStepSearchMatch={handleStepSearchMatch}
@@ -1665,13 +1749,8 @@ export function App() {
           languages={ocrLanguages}
           selectedLanguage={ocrLanguage}
           onSelectLanguage={setOcrLanguage}
-          onRunThisPage={() => void runOcrForPages([activeTab.currentPage], ocrLanguage)}
-          onRunAllPages={() =>
-            void runOcrForPages(
-              Array.from({ length: activeTab.pages.length }, (_, index) => index),
-              ocrLanguage,
-            )
-          }
+          onRunThisPage={handleRunOcrThisPage}
+          onRunAllPages={handleRunOcrAllPages}
           onCancel={handleCancelOcr}
           onRefreshLanguages={refreshOcrLanguages}
           onOpenLanguageSettings={handleOpenOcrSettings}
@@ -1770,8 +1849,8 @@ export function App() {
               onToggleEditBold={handleToggleEditBold}
               onToggleEditItalic={handleToggleEditItalic}
               onRotatePage={handleRotateActivePage}
-              onUndo={() => void handleUndo()}
-              onRedo={() => void handleRedo()}
+              onUndo={handleUndoAction}
+              onRedo={handleRedoAction}
               onSave={handleSave}
             />
           </>

@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, RotateCw, Trash2 } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getOutlineCommand, pageImageUrl, setInternalDragActive } from "../hooks/usePdfCommands";
 import type { OutlineItem, PageInfo } from "../state/types";
 import { exactTargetWidthPx, fitScale, scalePercentForRender } from "../state/zoom";
@@ -340,7 +340,11 @@ const ThumbnailItem = memo(function ThumbnailItem({
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const targetPx = Math.min(360, exactTargetWidthPx(w, dpr));
   const scalePct = scalePercentForRender(targetPx / Math.max(1, page.widthPt), 1);
-  const src = visible ? pageImageUrl(docId, pageIndex, scalePct, targetPx, pageVersion) : null;
+  // Memoized so unrelated re-renders (e.g. zoom) never rebuild the thumbnail URL.
+  const src = useMemo(
+    () => (visible ? pageImageUrl(docId, pageIndex, scalePct, targetPx, pageVersion) : null),
+    [visible, docId, pageIndex, scalePct, targetPx, pageVersion],
+  );
 
   return (
     <div

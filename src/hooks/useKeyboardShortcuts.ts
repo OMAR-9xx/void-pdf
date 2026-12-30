@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 export interface ShortcutHandlers {
   hasDoc: boolean;
@@ -185,12 +185,17 @@ export function handleShortcutKeyDown(event: KeyLikeEvent, handlers: ShortcutHan
 }
 
 export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
+  // Latest-ref pattern: subscribe once and always dispatch through the newest
+  // handlers, so re-renders (e.g. per-frame zoom updates) never churn listeners.
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      handleShortcutKeyDown(event, handlers);
+      handleShortcutKeyDown(event, handlersRef.current);
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handlers]);
+  }, []);
 }

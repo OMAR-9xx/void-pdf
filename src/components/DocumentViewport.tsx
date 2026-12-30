@@ -896,10 +896,13 @@ const PageCanvas = memo(function PageCanvas({
     return () => window.clearTimeout(timer);
   }, [docId, pageIndex, onScreen, eager, printMode]);
 
-  const targetUrl =
-    inView || prefetch
-      ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx, pageVersion)
-      : null;
+  const targetUrl = useMemo(
+    () =>
+      inView || prefetch
+        ? pageImageUrl(docId, pageIndex, scalePercent, targetWidthPx, pageVersion)
+        : null,
+    [inView, prefetch, docId, pageIndex, scalePercent, targetWidthPx, pageVersion],
+  );
 
   useEffect(() => {
     if (!targetUrl || targetUrl === displayedUrl) return;
@@ -1057,8 +1060,6 @@ const PageCanvas = memo(function PageCanvas({
             pageIndex={pageIndex}
             page={page}
             pageVersion={pageVersion}
-            pageWidthPx={width}
-            pageHeightPx={height}
             pageText={pageText}
             annotations={annotations}
             annotationTool={

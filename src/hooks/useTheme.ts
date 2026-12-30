@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ThemeMode } from "../state/types";
 
 const THEME_STORAGE_KEY = "void-pdf-theme";
@@ -28,9 +28,9 @@ export function useTheme() {
     }
   }, [theme]);
 
-  const cycleTheme = () => {
+  const cycleTheme = useCallback(() => {
     setTheme((current) => THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length]);
-  };
+  }, []);
 
   return { theme, setTheme, cycleTheme };
 }

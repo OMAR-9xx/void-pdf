@@ -15,8 +15,16 @@ import { memo, useEffect, useRef, useState } from "react";
 import appLogo from "../assets/logo.png";
 import { useWindowControls } from "../hooks/useWindowControls";
 import type { AppSettings, DefaultZoomPref } from "../state/settings";
-import type { DocumentTab, ThemeMode } from "../state/types";
+import type { ThemeMode } from "../state/types";
 import { InlineSearchControl } from "./InlineSearchControl";
+
+/** Identity fields of a tab — the only ones the top bar renders. */
+export interface TabBarTab {
+  docId: number;
+  path: string;
+  title: string;
+  isDirty: boolean;
+}
 
 type MenuKey = "file" | "edit" | "tools" | "settings" | "help";
 type DropdownMenuKey = Exclude<MenuKey, "settings">;
@@ -42,7 +50,7 @@ interface MenuItemDef {
 }
 
 interface UnifiedTopBarProps {
-  tabs: DocumentTab[];
+  tabs: TabBarTab[];
   activeDocId: number | null;
   sidebarOpen: boolean;
   theme: ThemeMode;

@@ -27,8 +27,6 @@ interface TextSelectionLayerProps {
   pageIndex: number;
   page: PageInfo;
   pageVersion: number;
-  pageHeightPx: number;
-  pageWidthPx: number;
   pageText: PageTextMap | undefined;
   annotations?: PageAnnotation[];
   /** Non-null when an annotation tool (Highlight / Underline / StrikeOut) is active. */
@@ -90,8 +88,6 @@ export const TextSelectionLayer = memo(function TextSelectionLayer({
   pageIndex,
   page,
   pageVersion,
-  pageHeightPx,
-  pageWidthPx,
   pageText,
   annotations = [],
   annotationTool,
@@ -230,6 +226,7 @@ export const TextSelectionLayer = memo(function TextSelectionLayer({
           });
         }
       }}
+      style={{ containerType: "size" }}
       className="pdf-text-layer absolute inset-0 z-10 cursor-default select-text"
     >
       {pageText?.spans.map((span) => (
@@ -238,8 +235,6 @@ export const TextSelectionLayer = memo(function TextSelectionLayer({
           span={span}
           spanKey={spanKeyFor(span.id)}
           page={page}
-          pageHeightPx={pageHeightPx}
-          pageWidthPx={pageWidthPx}
         />
       ))}
     </div>
@@ -250,33 +245,29 @@ interface SelectableSpanProps {
   span: TextSpan;
   spanKey: string;
   page: PageInfo;
-  pageHeightPx: number;
-  pageWidthPx: number;
 }
 
 const SelectableSpan = memo(function SelectableSpan({
   span,
   spanKey,
   page,
-  pageHeightPx,
-  pageWidthPx,
 }: SelectableSpanProps) {
   const spanRef = useRef<HTMLSpanElement | null>(null);
   const rect = pdfRectToOverlayStyle(span.bbox, page);
-  const targetWidthPx = Math.max(1, (rect.widthPct / 100) * pageWidthPx);
-  const targetHeightPx = Math.max(8, (rect.heightPct / 100) * pageHeightPx);
-  const fontSizePx = Math.max(7, targetHeightPx * 0.88);
 
+  // Font sizes scale with the page via container units, so only measure the
+  // horizontal width ratio once per span instead of on every zoom frame.
   useLayoutEffect(() => {
     const node = spanRef.current;
-    if (!node) return;
+    const layer = node?.parentElement;
+    if (!node || !layer) return;
     node.style.transform = "none";
     const naturalWidth = node.getBoundingClientRect().width;
-    if (naturalWidth > 0.5 && Number.isFinite(targetWidthPx)) {
-      const ratio = targetWidthPx / naturalWidth;
-      node.style.transform = `scaleX(${ratio})`;
+    const targetWidthPx = (rect.widthPct / 100) * layer.getBoundingClientRect().width;
+    if (naturalWidth > 0.5 && Number.isFinite(targetWidthPx) && targetWidthPx > 0) {
+      node.style.transform = `scaleX(${targetWidthPx / naturalWidth})`;
     }
-  }, [span.text, targetWidthPx, fontSizePx]);
+  }, [span, page]);
 
   return (
     <span
@@ -286,8 +277,8 @@ const SelectableSpan = memo(function SelectableSpan({
         left: `${rect.leftPct}%`,
         top: `${rect.topPct}%`,
         height: `${rect.heightPct}%`,
-        fontSize: `${fontSizePx}px`,
-        lineHeight: `${targetHeightPx}px`,
+        fontSize: `max(7px, calc(max(8px, ${rect.heightPct}cqh) * 0.88))`,
+        lineHeight: `max(8px, ${rect.heightPct}cqh)`,
         transformOrigin: "left top",
         color: "transparent",
       }}
